@@ -53,6 +53,7 @@ DEFAULTS = {
         "footer": True,
         "sparkline": True,
         "cores": True,
+        "sockets": True,
     },
 }
 
@@ -569,6 +570,26 @@ class RenderInfo:
         return names
 
 
+_CPU_TOPOLOGY = {"pkgs": [], "at": 0.0}
+
+
+def cpu_packages():
+    """Номер физического пакета (сокета) для каждого логического CPU."""
+    now = time.time()
+    if _CPU_TOPOLOGY["pkgs"] and (now - _CPU_TOPOLOGY["at"]) < 300:
+        return _CPU_TOPOLOGY["pkgs"]
+    n = os.cpu_count() or 0
+    pkgs = []
+    for i in range(n):
+        v = read_int("/sys/devices/system/cpu/cpu%d/topology/physical_package_id" % i)
+        pkgs.append(v if v is not None else 0)
+    if not any(pkgs):
+        pkgs = [0] * n
+    _CPU_TOPOLOGY["pkgs"] = pkgs
+    _CPU_TOPOLOGY["at"] = now
+    return pkgs
+
+
 _CPU_TEMP_CACHE = {"paths": [], "at": 0.0}
 
 
@@ -584,15 +605,23 @@ def cpu_package_temps():
                 continue
             for p in glob.glob(os.path.join(h, "temp*_input")):
                 label = read_text(p[:-6] + "_label") or ""
-                if "Package" in label or label in ("Tdie", "Tctl", "Tccd1"):
-                    paths.append((chip, p))
+                if "Package" in label:
+                    tail = label.strip().split()[-1]
+                    pkg = int(tail) if tail.isdigit() else 0
+                elif label in ("Tdie", "Tctl"):
+                    pkg = 0
+                elif label.startswith("Tccd"):
+                    pkg = int(label[4:]) if label[4:].isdigit() else 0
+                else:
+                    continue
+                paths.append((pkg, p))
         _CPU_TEMP_CACHE["paths"] = paths
         _CPU_TEMP_CACHE["at"] = now
     temps = {}
-    for chip, p in _CPU_TEMP_CACHE["paths"]:
+    for pkg, p in _CPU_TEMP_CACHE["paths"]:
         v = read_int(p)
         if v is not None:
-            temps.setdefault(chip, []).append(v / 1000.0)
+            temps[int(pkg)] = v / 1000.0
     return temps
 
 
@@ -610,12 +639,28 @@ def sample_cpu(delay=None):
     except Exception:
         freq = None
     temps = cpu_package_temps()
+    # загрузка по физическим сокетам
+    group = {}
+    pkgs = cpu_packages()
+    for i, v in enumerate(cpus):
+        pkg = pkgs[i] if i < len(pkgs) else 0
+        group.setdefault(pkg, []).append(v)
+    packages = []
+    for pkg in sorted(group):
+        vals = group[pkg]
+        packages.append({
+            "id": pkg,
+            "load": sum(vals) / len(vals) if vals else 0.0,
+            "temp": temps.get(pkg),
+            "cores": len(vals),
+        })
     vm = psutil.virtual_memory()
     return {
         "cpus": cpus,
         "total": total,
         "freq": freq,
         "temps": temps,
+        "packages": packages,
         "ram_used": vm.used,
         "ram_total": vm.total,
         "ram_pct": getattr(vm, "percent", 0),
@@ -661,7 +706,11 @@ class DemoSnapshot:
                      11, 38, 2, 49, 15, 58, 6, 29, 44, 10, 66, 21, 4, 35, 52, 8,
                      25, 61, 13, 47, 3, 31, 56, 9],
             "freq": 3120.0,
-            "temps": {"coretemp": [47.0, 49.0]},
+            "temps": {0: 47.0, 1: 49.0},
+            "packages": [
+                {"id": 0, "load": 41.0, "temp": 47.0, "cores": 20},
+                {"id": 1, "load": 33.0, "temp": 49.0, "cores": 20},
+            ],
             "ram_used": 36 * 1024 ** 3,
             "ram_total": 126 * 1024 ** 3,
             "ram_pct": 28.6,
@@ -717,6 +766,7 @@ class Snapshot:
                 "total": round(self.cpu["total"], 1),
                 "freq_mhz": self.cpu["freq"],
                 "temp_c": self.cpu["temps"],
+                "packages": self.cpu.get("packages", []),
                 "ram": {
                     "used": self.cpu["ram_used"],
                     "total": self.cpu["ram_total"],
@@ -743,10 +793,14 @@ class Snapshot:
         lines = []
         lines.append("%s %s" % (APP_NAME, VERSION))
         cpu = self.cpu
-        temps = [v for vs in cpu["temps"].values() for v in vs if v]
+        temps = [v for v in cpu["temps"].values() if v]
         tstr = ("/".join("%.0f" % v for v in sorted(temps)[:2]) + "°C") if temps else "—"
         fstr = "%.2f GHz" % (cpu["freq"] / 1000.0) if cpu["freq"] else "—"
         lines.append("%-4s %5.1f%%  %s  %s" % (t("cpu"), cpu["total"], tstr, fstr))
+        if len(cpu.get("packages") or []) > 1:
+            for pk in cpu["packages"]:
+                extra = ("  %.0f°C" % pk["temp"]) if pk.get("temp") is not None else ""
+                lines.append("     CPU%d %5.1f%%%s" % (pk["id"], pk["load"], extra))
         lines.append("%-4s %5.1f%%  %s / %s" % (
             t("ram"), cpu["ram_pct"], human_bytes(cpu["ram_used"]), human_bytes(cpu["ram_total"])))
         pres = ", ".join("%s" % a.name for a in self.presenting_gpus()) or "—"
@@ -1325,6 +1379,14 @@ class Hud:
                    color=Palette.faint, width=inner_w, ellipsize=True)
             c.y += (self.ROW - 4) * S
         if compact:
+            cpu = snap.cpu
+            parts = ["%.0f%%" % cpu["total"]]
+            pkgs = cpu.get("packages") or []
+            if len(pkgs) > 1:
+                parts += ["CPU%d %.0f%%" % (pk["id"], pk["load"]) for pk in pkgs]
+            c.text(m, c.y, "%s  %s" % (self.t("cpu"), " · ".join(parts)),
+                   size=self.SIZE_SMALL + 0.6, color=Palette.text, mono=False)
+            c.y += (self.ROW - 2) * S
             for g in snap.gpus:
                 self.draw_gpu_compact(c, g, m, inner_w)
             return
@@ -1368,7 +1430,7 @@ class Hud:
         snap = self.snapshot
         cpu = snap.cpu
         pct = cpu["total"]
-        temps = [v for vs in cpu["temps"].values() for v in vs if v]
+        temps = [v for v in cpu["temps"].values() if v]
         tmax = max(temps) if temps else None
         fhz = cpu["freq"]
 
@@ -1414,6 +1476,22 @@ class Hud:
                 c._rrect(x, c.y, bw, h, min(1.5 * S, bw / 2))
                 c.cr.fill()
             c.y += (h + 6) * S
+
+        # раздельная загрузка физических CPU (сокетов) + общее среднее выше
+        pkgs = cpu.get("packages") or []
+        if mods.get("sockets", True) and len(pkgs) > 1:
+            for pk in pkgs:
+                y = c.y
+                c.text(m, y, "CPU%d" % pk["id"], size=self.SIZE_SMALL, color=Palette.cpu, weight=600)
+                bx = m + 36 * S
+                barw = 70 * S
+                c.bar(bx, y + 3.5 * S, barw, 4 * S, pk["load"] / 100.0, Palette.cpu)
+                c.text(bx + barw + 8 * S, y, "%.0f%%" % pk["load"], size=self.SIZE_SMALL,
+                       color=Palette.text, mono=True)
+                if pk.get("temp") is not None:
+                    c.text(c.w - m, y, "%.0f°C" % pk["temp"], size=self.SIZE_SMALL,
+                           color=temp_color(pk["temp"], 70, 90), align="right", mono=True)
+                c.y = y + (self.ROW - 5) * S
 
     def draw_ram(self, c, m, inner_w):
         S = self.scale
