@@ -31,7 +31,7 @@ from collections import deque
 
 APP_ID = "io.github.templard.NekoHud"
 APP_NAME = "NEKOHUD"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 HOME = os.path.expanduser("~")
 CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "nekohud")
@@ -281,6 +281,7 @@ class Gpu:
         # hwmon на старых amdgpu читается до ~0.5 с и атрибуты блокируют друг друга,
         # поэтому все они читаются одним фоновым потоком, а UI берёт готовый снимок
         self._hw = {}
+        self._busy_hist = deque(maxlen=4)
         self._hw_lock = threading.Lock()
         self._hw_seq = 0
         self._hw_stop = False
@@ -375,6 +376,10 @@ class Gpu:
                         v = read_int(os.path.join(self.hwmon, name))
                         if v is not None:
                             vals[name] = v
+            b = vals.get("gpu_busy_percent")
+            if b is not None:
+                self._busy_hist.append(b)
+                vals["busy_avg"] = sum(self._busy_hist) / len(self._busy_hist)
             with self._hw_lock:
                 self._hw.update(vals)
                 self._hw_seq += 1
@@ -394,7 +399,8 @@ class Gpu:
         with self._hw_lock:
             hw = dict(self._hw)
         s = {}
-        s["busy"] = hw.get("gpu_busy_percent")
+        s["busy_now"] = hw.get("gpu_busy_percent")
+        s["busy"] = hw.get("busy_avg", s["busy_now"])
         temp = hw.get("temp1_input")
         s["temp"] = temp / 1000.0 if temp is not None else None
         s["fan_rpm"] = hw.get("fan1_input")
@@ -590,6 +596,104 @@ def cpu_packages():
     return pkgs
 
 
+_FREQ_PATHS = {"paths": [], "at": 0.0}
+
+
+def cpu_freq_paths():
+    now = time.time()
+    if _FREQ_PATHS["paths"] and (now - _FREQ_PATHS["at"]) < 300:
+        return _FREQ_PATHS["paths"]
+    paths = glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq")
+
+    def num(p):
+        try:
+            return int(p.split("/cpu")[-1].split("/")[0])
+        except ValueError:
+            return 0
+
+    paths.sort(key=num)
+    _FREQ_PATHS["paths"] = paths
+    _FREQ_PATHS["at"] = now
+    return paths
+
+
+def cpu_freqs_mhz():
+    out = []
+    for p in cpu_freq_paths():
+        v = read_int(p)                       # kHz
+        out.append(v / 1000.0 if v else None)
+    return out
+
+
+class CpuStat:
+    """Загрузка из /proc/stat — один источник правды для среднего и для сокетов."""
+
+    FIELDS = 8          # user nice system idle iowait irq softirq steal
+
+    def __init__(self):
+        self.prev = None
+
+    @staticmethod
+    def _read():
+        per, agg = [], None
+        try:
+            with open("/proc/stat", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    if not line.startswith("cpu"):
+                        break
+                    parts = line.split()
+                    if parts[0] == "cpu":
+                        agg = [int(x) for x in parts[1:9]]
+                    elif parts[0][3:].isdigit():
+                        per.append([int(x) for x in parts[1:9]])
+        except (OSError, ValueError):
+            return None, None
+        return per, agg
+
+    @staticmethod
+    def _busy(v):
+        return v[0] + v[1] + v[2] + v[5] + v[6] + v[7]
+
+    @staticmethod
+    def _total(v):
+        return v[0] + v[1] + v[2] + v[3] + v[4] + v[5] + v[6] + v[7]
+
+    def prime(self):
+        per, agg = self._read()
+        if per is not None:
+            self.prev = (per, agg)
+
+    def sample(self):
+        """(per_core[(busy,total)], (busy,total)) за интервал; None на первом вызове."""
+        per, agg = self._read()
+        if per is None or agg is None:
+            return None
+        prev, self.prev = self.prev, (per, agg)
+        if prev is None:
+            return None
+        pp, pa = prev
+        deltas = []
+        for cur, old in zip(per, pp):
+            deltas.append((max(0, self._busy(cur) - self._busy(old)),
+                           max(0, self._total(cur) - self._total(old))))
+        return deltas, (max(0, self._busy(agg) - self._busy(pa)),
+                        max(0, self._total(agg) - self._total(pa)))
+
+
+def pct(db, dt):
+    return (100.0 * db / dt) if dt > 0 else 0.0
+
+
+def fmt_mhz(v):
+    if not v:
+        return None
+    return ("%.2f GHz" % (v / 1000.0)) if v >= 1000 else ("%.0f MHz" % v)
+
+
+_CPULOAD = CpuStat()
+_CPULOAD.prime()
+
+
 _CPU_TEMP_CACHE = {"paths": [], "at": 0.0}
 
 
@@ -627,38 +731,52 @@ def cpu_package_temps():
 
 def sample_cpu(delay=None):
     import psutil
-    psutil.cpu_percent(interval=None, percpu=True)   # прогрев счётчиков
-    psutil.cpu_percent(interval=None)
     if delay:
+        _CPULOAD.prime()
         time.sleep(delay)
-    cpus = psutil.cpu_percent(interval=None, percpu=True)
-    total = psutil.cpu_percent(interval=None)
-    try:
-        fr = psutil.cpu_freq()
-        freq = fr.current if fr else None
-    except Exception:
-        freq = None
-    temps = cpu_package_temps()
-    # загрузка по физическим сокетам
-    group = {}
+    data = _CPULOAD.sample()
     pkgs = cpu_packages()
-    for i, v in enumerate(cpus):
+    if data is None:
+        deltas, (tdb, tdt) = [], (0, 0)
+        cpus = [0.0] * len(pkgs)
+    else:
+        deltas, (tdb, tdt) = data
+        cpus = [pct(db, dt) for db, dt in deltas]
+    total = pct(tdb, tdt)
+
+    freqs = cpu_freqs_mhz()
+    temps = cpu_package_temps()
+
+    # агрегируем по физическим сокетам (по сумме тиков, а не средним процентов)
+    group = {}
+    for i, _v in enumerate(cpus):
         pkg = pkgs[i] if i < len(pkgs) else 0
-        group.setdefault(pkg, []).append(v)
+        g = group.setdefault(pkg, {"cores": 0, "db": 0.0, "dt": 0.0, "freqs": []})
+        g["cores"] += 1
+        if i < len(deltas):
+            g["db"] += deltas[i][0]
+            g["dt"] += deltas[i][1]
+        if i < len(freqs) and freqs[i]:
+            g["freqs"].append(freqs[i])
+
     packages = []
     for pkg in sorted(group):
-        vals = group[pkg]
+        g = group[pkg]
+        fl = g["freqs"]
         packages.append({
             "id": pkg,
-            "load": sum(vals) / len(vals) if vals else 0.0,
+            "load": pct(g["db"], g["dt"]),
             "temp": temps.get(pkg),
-            "cores": len(vals),
+            "cores": g["cores"],
+            "freq": (sum(fl) / len(fl)) if fl else None,
         })
+
+    valid = [f for f in freqs if f]
     vm = psutil.virtual_memory()
     return {
         "cpus": cpus,
         "total": total,
-        "freq": freq,
+        "freq": (sum(valid) / len(valid)) if valid else None,
         "temps": temps,
         "packages": packages,
         "ram_used": vm.used,
@@ -708,8 +826,8 @@ class DemoSnapshot:
             "freq": 3120.0,
             "temps": {0: 47.0, 1: 49.0},
             "packages": [
-                {"id": 0, "load": 41.0, "temp": 47.0, "cores": 20},
-                {"id": 1, "load": 33.0, "temp": 49.0, "cores": 20},
+                {"id": 0, "load": 41.0, "temp": 47.0, "cores": 20, "freq": 3180.0},
+                {"id": 1, "load": 33.0, "temp": 49.0, "cores": 20, "freq": 3040.0},
             ],
             "ram_used": 36 * 1024 ** 3,
             "ram_total": 126 * 1024 ** 3,
@@ -800,7 +918,8 @@ class Snapshot:
         if len(cpu.get("packages") or []) > 1:
             for pk in cpu["packages"]:
                 extra = ("  %.0f°C" % pk["temp"]) if pk.get("temp") is not None else ""
-                lines.append("     CPU%d %5.1f%%%s" % (pk["id"], pk["load"], extra))
+                fq = ("  %s" % fmt_mhz(pk["freq"])) if pk.get("freq") else ""
+                lines.append("     CPU%d %5.1f%%%s%s" % (pk["id"], pk["load"], fq, extra))
         lines.append("%-4s %5.1f%%  %s / %s" % (
             t("ram"), cpu["ram_pct"], human_bytes(cpu["ram_used"]), human_bytes(cpu["ram_total"])))
         pres = ", ".join("%s" % a.name for a in self.presenting_gpus()) or "—"
@@ -1024,6 +1143,16 @@ class Canvas:
         self.cr.stroke()
 
 
+def core_color(fr):
+    """Загрузка потока -> цвет: синий (простой) -> циан -> янтарь (100%)."""
+    fr = max(0.0, min(1.0, fr))
+    if fr < 0.5:
+        t = fr / 0.5
+        return (0.24 + 0.08 * t, 0.46 + 0.40 * t, 0.88 + 0.10 * t)
+    t = (fr - 0.5) / 0.5
+    return (0.32 + 0.68 * t, 0.86 - 0.14 * t, 0.98 - 0.72 * t)
+
+
 def temp_color(v, warn=75.0, crit=90.0):
     if v is None:
         return Palette.dim
@@ -1054,6 +1183,7 @@ class Hud:
         self.cpu_hist = deque(maxlen=180)
         self._drag = None
         self._pressed = False
+        self._moved = False          # позиция сохраняется только после реального перетаскивания
         self._layouts_epoch = 0
 
         fonts = {
@@ -1225,9 +1355,12 @@ class Hud:
     def on_button_release(self, _w, ev):
         if ev.button == 1 and self._pressed:
             self._pressed = False
+            if self._drag is not None:
+                self._moved = True
             self._drag = None
-            self.cfg["position"] = list(self.win.get_position())
-            save_config(self.cfg)
+            if self._moved:
+                self.cfg["position"] = list(self.win.get_position())
+                save_config(self.cfg)
         return True
 
     def on_key(self, _w, ev):
@@ -1312,7 +1445,7 @@ class Hud:
             GLib.source_remove(self.timer)
             self.timer = None
         try:
-            if self.win.get_visible():
+            if self._moved and self.win.get_visible():
                 self.cfg["position"] = list(self.win.get_position())
         except Exception:
             pass
@@ -1466,14 +1599,18 @@ class Hud:
             n = len(cores)
             gap = 1.5 * S
             bw = max(1.0, (inner_w - gap * (n - 1)) / n)
-            h = 9 * S
+            h = 12 * S
             for i, v in (enumerate(cores) if c.draw_enabled else ()):
                 x = m + i * (bw + gap)
                 fr = max(0.0, min(1.0, v / 100.0))
-                # «тепловая» полоска: яркость = загрузка потока
-                c.cr.set_source_rgba(Palette.cpu[0], Palette.cpu[1], Palette.cpu[2],
-                                     0.14 + 0.86 * fr)
-                c._rrect(x, c.y, bw, h, min(1.5 * S, bw / 2))
+                # тёмный трек, видимый даже при простое
+                c.cr.set_source_rgba(1, 1, 1, 0.09)
+                c._rrect(x, c.y, bw, h, min(2 * S, bw / 2))
+                c.cr.fill()
+                fh = max(1.6 * S, h * fr)      # даже у спящего потока виден цветной «пятак»
+                col = core_color(fr)
+                c.cr.set_source_rgba(col[0], col[1], col[2], 0.55 + 0.4 * fr)
+                c._rrect(x, c.y + h - fh, bw, fh, min(2 * S, bw / 2))
                 c.cr.fill()
             c.y += (h + 6) * S
 
@@ -1486,8 +1623,11 @@ class Hud:
                 bx = m + 36 * S
                 barw = 70 * S
                 c.bar(bx, y + 3.5 * S, barw, 4 * S, pk["load"] / 100.0, Palette.cpu)
-                c.text(bx + barw + 8 * S, y, "%.0f%%" % pk["load"], size=self.SIZE_SMALL,
-                       color=Palette.text, mono=True)
+                tw = c.text(bx + barw + 8 * S, y, "%.0f%%" % pk["load"], size=self.SIZE_SMALL,
+                            color=Palette.text, mono=True)
+                if pk.get("freq"):
+                    c.text(bx + barw + 8 * S + tw + 10 * S, y, fmt_mhz(pk["freq"]),
+                           size=self.SIZE_SMALL, color=Palette.dim, mono=True)
                 if pk.get("temp") is not None:
                     c.text(c.w - m, y, "%.0f°C" % pk["temp"], size=self.SIZE_SMALL,
                            color=temp_color(pk["temp"], 70, 90), align="right", mono=True)
