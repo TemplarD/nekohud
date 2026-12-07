@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=NekoHUD
+GenericName=System monitor HUD
+Comment=Compact HUD: CPU, RAM and every GPU (load, temp, fans, VRAM, display routing)
+Comment[ru]=Компактный HUD: CPU, RAM и все GPU (загрузка, температуры, кулеры, VRAM, вывод)
+Exec=nekohud
+Icon=nekohud
+Terminal=false
+Categories=System;Monitor;Utility;
+Keywords=hud;monitor;gpu;cpu;nvidia;amd;mangohud;
+StartupNotify=false
+X-GNOME-UsesNotifications=false

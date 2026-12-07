@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#111827"/>
+      <stop offset="1" stop-color="#070a10"/>
+    </linearGradient>
+    <linearGradient id="bar" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5ad6ff"/>
+      <stop offset="1" stop-color="#2a7fff"/>
+    </linearGradient>
+  </defs>
+
+  <!-- корпус-панель с ушками -->
+  <path d="M22 34 L30 14 L48 26 H80 L98 14 L106 34
+           Q112 40 112 50 V96 Q112 110 98 110 H30 Q16 110 16 96 V50 Q16 40 22 34 Z"
+        fill="url(#bg)" stroke="#2b3a55" stroke-width="3"/>
+
+  <!-- глазки -->
+  <circle cx="46" cy="56" r="5" fill="#5ad6ff"/>
+  <circle cx="82" cy="56" r="5" fill="#5ad6ff"/>
+
+  <!-- полоски-метрики -->
+  <rect x="34"  y="76" width="10" height="22" rx="4" fill="url(#bar)" opacity="0.95"/>
+  <rect x="50"  y="68" width="10" height="30" rx="4" fill="#37c8a4"/>
+  <rect x="66"  y="82" width="10" height="16" rx="4" fill="#ffb347"/>
+  <rect x="82"  y="72" width="10" height="26" rx="4" fill="#ff5c4d"/>
+</svg>

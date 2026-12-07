@@ -1,0 +1,1758 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""
+NEKOHUD — маленький HUD-монитор для CPU и НЕСКОЛЬКИХ GPU.
+
+Показывает:
+  * загрузку / температуру / частоту CPU и RAM;
+  * каждую GPU отдельно: загрузку, температуру, обороты кулера (если есть датчик),
+    питание, VRAM, частоты, активных клиентов (по /dev/dri/renderD*);
+  * какая карта реально выводит изображение (по подключённым выходам DRM);
+  * каким рендерером работает OpenGL (аппаратный / llvmpipe) и какие Vulkan-устройства есть.
+
+Работает поверх всех окон, перетаскивается ЛКМ, меню — ПКМ, Esc — скрыть.
+Второй запуск того же бинарника показывает/скрывает окно (можно повесить на горячую клавишу).
+
+Только stdlib + PyGObject (python3-gi) + psutil. Без личных данных в коде.
+"""
+
+import os
+import sys
+import glob
+import json
+import time
+import signal
+import shutil
+import socket
+import subprocess
+import traceback
+import threading
+from collections import deque
+
+APP_ID = "io.github.templard.NekoHud"
+APP_NAME = "NEKOHUD"
+VERSION = "1.0.0"
+
+HOME = os.path.expanduser("~")
+CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "nekohud")
+CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+
+DEFAULTS = {
+    "interval_ms": 1000,
+    "scale": 1.0,
+    "opacity": 0.86,
+    "lang": "auto",          # auto | ru | en
+    "compact": False,
+    "width": 390,
+    "position": None,        # [x, y]
+    "modules": {
+        "cpu": True,
+        "ram": True,
+        "gpus": True,
+        "clients": True,
+        "footer": True,
+        "sparkline": True,
+        "cores": True,
+    },
+}
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  i18n
+# ──────────────────────────────────────────────────────────────────────────────
+
+STRINGS = {
+    "ru": {
+        "screen": "Вывод",
+        "soft": "софт",
+        "hw": "hw",
+        "cpu": "CPU",
+        "ram": "RAM",
+        "gpu": "GPU",
+        "temp": "t",
+        "fan": "вент",
+        "fan_pwm": "вент. ШИМ",
+        "power": "PPT",
+        "vram": "VRAM",
+        "load": "нагр",
+        "clocks": "част",
+        "clients": "клиенты",
+        "no_clients": "нет",
+        "outputs": "выходы",
+        "no_outputs": "нет выходов",
+        "no_load": "нет счётчика",
+        "nouveau_note": "nouveau: нагрузка недоступна",
+        "footer": "ЛКМ — тащить · 2×ЛКМ — свернуть · ПКМ — меню · Esc — скрыть",
+        "menu_refresh": "Обновить сейчас",
+        "menu_hide": "Скрыть",
+        "menu_show": "Показать",
+        "menu_quit": "Выход",
+        "menu_compact": "Компактный режим",
+        "menu_full": "Полный режим",
+        "menu_opacity": "Прозрачность",
+        "menu_interval": "Интервал",
+        "menu_lang": "Язык",
+        "menu_info": "Обновить инфо о рендере",
+        "menu_snapshot": "Снимок в PNG…",
+        "menu_config": "Открыть папку конфига",
+        "rpm": "об/мин",
+        "pkg": "пакет",
+        "cores": "ядер",
+        "master": "master",
+        "compute": "compute",
+        "present": "ВЫВОД",
+        "gl": "GL",
+        "vk": "VK",
+    },
+    "en": {
+        "screen": "Display",
+        "soft": "soft",
+        "hw": "hw",
+        "cpu": "CPU",
+        "ram": "RAM",
+        "gpu": "GPU",
+        "temp": "t",
+        "fan": "fan",
+        "fan_pwm": "fan PWM",
+        "power": "PPT",
+        "vram": "VRAM",
+        "load": "load",
+        "clocks": "clk",
+        "clients": "clients",
+        "no_clients": "none",
+        "outputs": "outputs",
+        "no_outputs": "no outputs",
+        "no_load": "no counter",
+        "nouveau_note": "nouveau: no load counter",
+        "footer": "LMB drag · 2×LMB collapse · RMB menu · Esc hide",
+        "menu_refresh": "Refresh now",
+        "menu_hide": "Hide",
+        "menu_show": "Show",
+        "menu_quit": "Quit",
+        "menu_compact": "Compact mode",
+        "menu_full": "Full mode",
+        "menu_opacity": "Opacity",
+        "menu_interval": "Interval",
+        "menu_lang": "Language",
+        "menu_info": "Refresh renderer info",
+        "menu_snapshot": "Save PNG…",
+        "menu_config": "Open config folder",
+        "rpm": "rpm",
+        "pkg": "pkg",
+        "cores": "cores",
+        "master": "master",
+        "compute": "compute",
+        "present": "DISPLAY",
+        "gl": "GL",
+        "vk": "VK",
+    },
+}
+
+
+def detect_lang(pref):
+    if pref in ("ru", "en"):
+        return pref
+    for var in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        v = os.environ.get(var, "")
+        if v.lower().startswith("ru"):
+            return "ru"
+        if v.lower().startswith("en"):
+            return "en"
+    return "en"
+
+
+class T:
+    def __init__(self, lang):
+        self.lang = lang if lang in STRINGS else "en"
+        self.table = STRINGS[self.lang]
+
+    def __call__(self, key, *args):
+        s = self.table.get(key, STRINGS["en"].get(key, key))
+        return s.format(*args) if args else s
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  sysfs / proc helpers
+# ──────────────────────────────────────────────────────────────────────────────
+
+def read_text(path, default=None):
+    """sysfs-чтение через os.read: не держит GIL на медленных файлах (amdgpu power1_average)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return default
+    try:
+        data = os.read(fd, 512)
+    except OSError:
+        return default
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return data.decode("utf-8", "replace").strip()
+
+
+def read_int(path, default=None):
+    v = read_text(path)
+    if v is None or v == "":
+        return default
+    try:
+        return int(float(v))
+    except ValueError:
+        return default
+
+
+def read_link(path):
+    try:
+        return os.path.realpath(path)
+    except OSError:
+        return None
+
+
+def human_bytes(n):
+    if n is None:
+        return "—"
+    step = 1024.0
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if abs(n) < step or unit == "TiB":
+            return ("%.1f %s" % (n, unit)) if unit != "B" else ("%d B" % n)
+        n /= step
+    return "—"
+
+
+def human_hz(hz):
+    if hz is None:
+        return "—"
+    if hz >= 1e9:
+        return "%.2f GHz" % (hz / 1e9)
+    return "%d MHz" % (hz / 1e6)
+
+
+# vendor id -> accent colour (R,G,B 0..1) for the section
+VENDOR_COLORS = {
+    "0x1002": (0.95, 0.36, 0.30),   # AMD
+    "0x10de": (0.52, 0.78, 0.10),   # NVIDIA
+    "0x8086": (0.30, 0.62, 0.95),   # Intel
+}
+
+GPU_ROLE_COLORS = {
+    "present": (0.20, 0.82, 0.98),
+}
+
+
+class Gpu:
+    """Одна DRM-карта + всё, что про неё можно узнать из sysfs/proc."""
+
+    def __init__(self, card_path):
+        self.card = os.path.basename(card_path)                 # card1
+        self.dev_path = read_link(os.path.join(card_path, "device")) or ""
+        self.driver = read_text(os.path.join(card_path, "device", "driver", "module", "uevent")) or ""
+        if not self.driver:
+            d = read_link(os.path.join(card_path, "device", "driver"))
+            self.driver = os.path.basename(d) if d else "?"
+        self.vendor_id = (read_text(os.path.join(card_path, "device", "vendor")) or "").lower()
+        self.device_id = (read_text(os.path.join(card_path, "device", "device")) or "").lower()
+        self.pci_addr = os.path.basename(self.dev_path) if self.dev_path else "?"
+        if not self.pci_addr:
+            # pci address = "0000:81:00.0" — последние 3 компонента пути
+            parts = self.dev_path.split("/")
+            self.pci_addr = ":".join(parts[-3:]) if len(parts) >= 3 else "?"
+        self.accent = VENDOR_COLORS.get(self.vendor_id, (0.45, 0.72, 0.90))
+        self.hwmon = self._find_hwmon(card_path)
+        self.name = self._lookup_name()
+        self.card_node = "/dev/dri/" + self.card
+        self.render_node = self._find_render_node()
+        self.outputs = self._find_outputs()
+        self.boot_vga = read_text(os.path.join(card_path, "device", "boot_vga")) == "1"
+        self.caps = {
+            "busy": os.path.exists(os.path.join(card_path, "device", "gpu_busy_percent")),
+            "vram": os.path.exists(os.path.join(card_path, "device", "mem_info_vram_total")),
+            "fan_rpm": os.path.exists(os.path.join(self.hwmon or "/nonexistent", "fan1_input")),
+            "fan_pwm": os.path.exists(os.path.join(self.hwmon or "/nonexistent", "pwm1")),
+            "power": os.path.exists(os.path.join(self.hwmon or "/nonexistent", "power1_average")),
+            "sclk": os.path.exists(os.path.join(self.hwmon or "/nonexistent", "freq1_input")),
+            "mclk": os.path.exists(os.path.join(self.hwmon or "/nonexistent", "freq2_input")),
+            "temp": os.path.exists(os.path.join(self.hwmon or "/nonexistent", "temp1_input")),
+        }
+        self.clients = []          # [(pid, comm)]
+        self.last_sample = {}
+        self.history = deque(maxlen=180)
+        # hwmon на старых amdgpu читается до ~0.5 с и атрибуты блокируют друг друга,
+        # поэтому все они читаются одним фоновым потоком, а UI берёт готовый снимок
+        self._hw = {}
+        self._hw_lock = threading.Lock()
+        self._hw_seq = 0
+        self._hw_stop = False
+        self._hw_worker = None
+        self._hw_worker = threading.Thread(target=self._hw_loop, daemon=True,
+                                           name="hwmon-%s" % self.card)
+        self._hw_worker.start()
+
+    # -- discovery ------------------------------------------------------------
+    @staticmethod
+    def _find_hwmon(card_path):
+        cands = glob.glob(os.path.join(card_path, "device", "hwmon", "hwmon*"))
+        return cands[0] if cands else None
+
+    def _find_render_node(self):
+        for r in glob.glob("/sys/class/drm/renderD*"):
+            if read_link(os.path.join(r, "device")) == self.dev_path:
+                return "/dev/dri/" + os.path.basename(r)
+        return None
+
+    def _find_outputs(self):
+        outs = []
+        prefix = self.card + "-"
+        for p in sorted(glob.glob("/sys/class/drm/%s-*" % self.card)):
+            name = os.path.basename(p)
+            if not name.startswith(prefix):
+                continue
+            if read_text(os.path.join(p, "status")) == "connected":
+                outs.append(name[len(prefix):])
+        return outs
+
+    def _lookup_name(self):
+        # 1) lspci -mm — поля: class, vendor, device, rev, subvendor, subdevice
+        try:
+            out = subprocess.run(
+                ["lspci", "-s", self.pci_addr, "-mm"],
+                capture_output=True, text=True, timeout=2,
+            ).stdout.strip()
+            if out:
+                chunks, buf, inq = [], "", False
+                for ch in out:
+                    if ch == '"':
+                        inq = not inq
+                        continue
+                    if ch == " " and not inq:
+                        if buf:
+                            chunks.append(buf)
+                            buf = ""
+                        continue
+                    buf += ch
+                if buf:
+                    chunks.append(buf)
+                if len(chunks) >= 4:
+                    device = chunks[3] or chunks[2]
+                    # "Fiji [Radeon R9 FURY / NANO Series]" -> последняя скобка
+                    if "[" in device and device.rstrip().endswith("]"):
+                        inner = device[device.rfind("[") + 1:].rstrip("]").strip()
+                        if inner:
+                            device = inner
+                    for junk in ("Series",):
+                        device = device.replace(junk, "")
+                    return " ".join(device.split())
+        except (OSError, subprocess.SubprocessError):
+            pass
+        # 2) fallback — id + драйвер
+        return "%s %s" % (self.driver, self.device_id or "?")
+
+    # -- фоновое чтение hwmon -------------------------------------------------
+    HW_FAST = ("temp1_input", "fan1_input", "fan1_max", "pwm1", "pwm1_max",
+               "freq1_input", "freq2_input", "in0_input")
+    HW_SLOW = ("power1_average", "power1_cap")
+
+    DEV_ATTRS = ("gpu_busy_percent", "mem_info_vram_used", "mem_info_vram_total",
+                 "mem_info_gtt_used", "mem_info_gtt_total")
+
+    def _hw_loop(self):
+        d = os.path.join("/sys/class/drm", self.card, "device")
+        tick = 0
+        while not self._hw_stop:
+            vals = {}
+            for name in self.DEV_ATTRS:
+                v = read_int(os.path.join(d, name))
+                if v is not None:
+                    vals[name] = v
+            if self.hwmon:
+                for name in self.HW_FAST:
+                    v = read_int(os.path.join(self.hwmon, name))
+                    if v is not None:
+                        vals[name] = v
+                if tick % 3 == 0:          # медленное питание — раз в ~2 с
+                    for name in self.HW_SLOW:
+                        v = read_int(os.path.join(self.hwmon, name))
+                        if v is not None:
+                            vals[name] = v
+            with self._hw_lock:
+                self._hw.update(vals)
+                self._hw_seq += 1
+            tick += 1
+            time.sleep(0.6)
+
+    def stop(self):
+        self._hw_stop = True
+
+    def wait_hw(self, timeout=1.6):
+        t0 = time.time()
+        while self._hw_seq == 0 and (time.time() - t0) < timeout:
+            time.sleep(0.02)
+
+    # -- снимок ---------------------------------------------------------------
+    def sample(self, clients_scan=None):
+        with self._hw_lock:
+            hw = dict(self._hw)
+        s = {}
+        s["busy"] = hw.get("gpu_busy_percent")
+        temp = hw.get("temp1_input")
+        s["temp"] = temp / 1000.0 if temp is not None else None
+        s["fan_rpm"] = hw.get("fan1_input")
+        s["fan_max"] = hw.get("fan1_max")
+        pwm, pwm_max = hw.get("pwm1"), hw.get("pwm1_max") or 255
+        s["fan_pwm"] = (100.0 * pwm / pwm_max) if pwm is not None else None
+        pw = hw.get("power1_average")
+        cap = hw.get("power1_cap")
+        s["power"] = pw / 1e6 if pw is not None else None
+        s["power_cap"] = (cap / 1e6) if cap else None
+        s["sclk"] = hw.get("freq1_input")
+        s["mclk"] = hw.get("freq2_input")
+        vdd = hw.get("in0_input")
+        s["vdd"] = vdd / 1000.0 if vdd is not None else None
+        s["vram_used"] = hw.get("mem_info_vram_used")
+        s["vram_total"] = hw.get("mem_info_vram_total")
+        s["gtt_used"] = hw.get("mem_info_gtt_used")
+        s["gtt_total"] = hw.get("mem_info_gtt_total")
+        if clients_scan is not None:
+            self.clients = clients_scan.get(self.render_node, [])
+            self.card_clients = clients_scan.get(self.card_node, [])
+        self.history.append(max(0, min(100, s["busy"]))) if s["busy"] is not None else self.history.append(0)
+        self.last_sample = s
+        return s
+
+
+_GPU_CACHE = {"gpus": [], "at": 0.0}
+_CLIENT_CACHE = {"map": {}, "at": 0.0}
+
+
+def discover_gpus(force=False):
+    """Кэш на 10 с: lspci/hwmon недёшевы, а горячее подключение — редкость."""
+    now = time.time()
+    if not force and _GPU_CACHE["at"] and (now - _GPU_CACHE["at"]) < 10:
+        return _GPU_CACHE["gpus"]
+    old = {g.card: g for g in _GPU_CACHE["gpus"]}
+    cards = sorted(glob.glob("/sys/class/drm/card[0-9]"))
+    gpus = []
+    for c in cards:
+        card = os.path.basename(c)
+        g = old.get(card)
+        if g is None:
+            try:
+                g = Gpu(c)
+            except Exception:
+                traceback.print_exc()
+                continue
+        else:
+            g.outputs = g._find_outputs()        # выходы могут поменяться
+        gpus.append(g)
+    for card, g in old.items():
+        if card not in [x.card for x in gpus]:
+            g.stop()
+    _GPU_CACHE["gpus"] = gpus
+    _GPU_CACHE["at"] = now
+    return gpus
+
+
+def scan_drm_clients(force=False):
+    """Возвращает {node: [(pid, comm, nfds)]} по /proc/*/fd — кто держит /dev/dri/*."""
+    now = time.time()
+    if not force and _CLIENT_CACHE["at"] and (now - _CLIENT_CACHE["at"]) < 10.0:
+        return _CLIENT_CACHE["map"]
+    result = {}
+    for p in glob.glob("/proc/[0-9]*"):
+        try:
+            pid = int(os.path.basename(p))
+        except ValueError:
+            continue
+        try:
+            fds = os.listdir(os.path.join(p, "fd"))
+        except OSError:
+            continue
+        comm = read_text(os.path.join(p, "comm"), "?")
+        seen = set()
+        for fd in fds:
+            try:
+                tgt = os.readlink(os.path.join(p, "fd", fd))
+            except OSError:
+                continue
+            if not tgt.startswith("/dev/dri/"):
+                continue
+            if tgt in seen:
+                continue
+            seen.add(tgt)
+            result.setdefault(tgt, []).append((pid, comm, 1))
+    # dedupe by (pid, comm)
+    out = {}
+    for node, items in result.items():
+        d = {}
+        for pid, comm, n in items:
+            key = (pid, comm)
+            d[key] = d.get(key, 0) + n
+        out[node] = sorted(((pid, comm, n) for (pid, comm), n in d.items()))
+    _CLIENT_CACHE["map"] = out
+    _CLIENT_CACHE["at"] = now
+    return out
+
+
+class RenderInfo:
+    """Кто рендерит OpenGL и какие Vulkan-устройства есть (обновляется редко)."""
+
+    def __init__(self):
+        self.gl = "?"
+        self.gl_soft = False
+        self.vk = []
+        self.loaded_at = 0
+        self.ttl = 15
+        self._lock = threading.Lock()
+
+    def refresh(self, force=False, blocking=False):
+        now = time.time()
+        if not force and (now - self.loaded_at) < self.ttl:
+            return
+        if blocking:
+            self._do_refresh()
+            return
+        if not self._lock.acquire(blocking=False):
+            return                      # уже опрашиваем в фоне
+        threading.Thread(target=self._do_refresh, daemon=True).start()
+
+    def _do_refresh(self):
+        try:
+            gl, soft = self._probe_gl()
+            vk = self._probe_vk()
+            self.loaded_at = time.time()
+            self.gl, self.gl_soft, self.vk = gl, soft, vk
+        except Exception:
+            traceback.print_exc()
+        finally:
+            try:
+                self._lock.release()
+            except RuntimeError:
+                pass
+
+    @staticmethod
+    def _probe_gl():
+        exe = shutil.which("glxinfo")
+        if not exe:
+            return "?", False
+        try:
+            out = subprocess.run([exe, "-B"], capture_output=True, text=True, timeout=3).stdout
+        except (OSError, subprocess.SubprocessError):
+            return "?", False
+        dev = None
+        for line in out.splitlines():
+            line = line.strip()
+            if line.startswith("Device:"):
+                dev = line.split(":", 1)[1].strip()
+                dev = dev.rsplit("(", 1)[0].strip()
+                break
+            if line.startswith("OpenGL renderer string:"):
+                dev = line.split(":", 1)[1].strip()
+        soft = bool(dev and "llvmpipe" in dev.lower()) or bool(dev and "softpipe" in dev.lower())
+        return dev or "?", soft
+
+    @staticmethod
+    def _probe_vk():
+        exe = shutil.which("vulkaninfo")
+        if not exe:
+            return []
+        try:
+            out = subprocess.run([exe, "--summary"], capture_output=True, text=True, timeout=6).stdout
+        except (OSError, subprocess.SubprocessError):
+            return []
+        names = []
+        for line in out.splitlines():
+            line = line.strip()
+            if line.startswith("deviceName"):
+                name = line.split("=", 1)[1].strip()
+                if name and name not in names:
+                    names.append(name)
+        return names
+
+
+_CPU_TEMP_CACHE = {"paths": [], "at": 0.0}
+
+
+def cpu_package_temps():
+    """Температуры пакетов CPU напрямую из hwmon (без psutil: тот лезет и в GPU-hwmon,
+    где чтение на старых amdgpu блокируется на полсекунды). Пути кэшируются на минуту."""
+    now = time.time()
+    if not _CPU_TEMP_CACHE["paths"] or (now - _CPU_TEMP_CACHE["at"]) > 60:
+        paths = []
+        for h in glob.glob("/sys/class/hwmon/hwmon*"):
+            chip = read_text(os.path.join(h, "name"))
+            if chip not in ("coretemp", "k10temp", "zenpower"):
+                continue
+            for p in glob.glob(os.path.join(h, "temp*_input")):
+                label = read_text(p[:-6] + "_label") or ""
+                if "Package" in label or label in ("Tdie", "Tctl", "Tccd1"):
+                    paths.append((chip, p))
+        _CPU_TEMP_CACHE["paths"] = paths
+        _CPU_TEMP_CACHE["at"] = now
+    temps = {}
+    for chip, p in _CPU_TEMP_CACHE["paths"]:
+        v = read_int(p)
+        if v is not None:
+            temps.setdefault(chip, []).append(v / 1000.0)
+    return temps
+
+
+def sample_cpu(delay=None):
+    import psutil
+    psutil.cpu_percent(interval=None, percpu=True)   # прогрев счётчиков
+    psutil.cpu_percent(interval=None)
+    if delay:
+        time.sleep(delay)
+    cpus = psutil.cpu_percent(interval=None, percpu=True)
+    total = psutil.cpu_percent(interval=None)
+    try:
+        fr = psutil.cpu_freq()
+        freq = fr.current if fr else None
+    except Exception:
+        freq = None
+    temps = cpu_package_temps()
+    vm = psutil.virtual_memory()
+    return {
+        "cpus": cpus,
+        "total": total,
+        "freq": freq,
+        "temps": temps,
+        "ram_used": vm.used,
+        "ram_total": vm.total,
+        "ram_pct": getattr(vm, "percent", 0),
+    }
+
+
+RENDER = RenderInfo()
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  Демо-данные (--demo): скриншоты и проверка раскладки без железа
+# ──────────────────────────────────────────────────────────────────────────────
+
+class DemoGpu:
+    def __init__(self, name, driver, accent, outputs, sample, history, clients):
+        self.card = "cardX"
+        self.pci_addr = "0000:00:00.0"
+        self.driver = driver
+        self.name = name
+        self.outputs = outputs
+        self.boot_vga = bool(outputs)
+        self.accent = accent
+        self.clients = clients
+        self.history = deque(history, maxlen=180)
+        self.last_sample = sample
+        self.caps = {"busy": sample.get("busy") is not None}
+
+
+class DemoRender:
+    def __init__(self):
+        self.gl = "llvmpipe (LLVM 21.1.8, 256 bits)"
+        self.gl_soft = True
+        self.vk = ["AMD Radeon R9 FURY Series (RADV FIJI)", "llvmpipe"]
+
+    def refresh(self, *a, **kw):
+        return None
+
+
+class DemoSnapshot:
+    def __init__(self):
+        self.cpu = {
+            "total": 37.0,
+            "cpus": [12, 44, 8, 61, 3, 27, 55, 9, 18, 72, 5, 33, 41, 7, 23, 64,
+                     11, 38, 2, 49, 15, 58, 6, 29, 44, 10, 66, 21, 4, 35, 52, 8,
+                     25, 61, 13, 47, 3, 31, 56, 9],
+            "freq": 3120.0,
+            "temps": {"coretemp": [47.0, 49.0]},
+            "ram_used": 36 * 1024 ** 3,
+            "ram_total": 126 * 1024 ** 3,
+            "ram_pct": 28.6,
+        }
+        self.render = DemoRender()
+        self.gpus = [
+            DemoGpu("Radeon R9 FURY X", "amdgpu", (0.95, 0.36, 0.30), [],
+                    {"busy": 87, "temp": 71.0, "fan_rpm": 2740, "fan_max": 4200,
+                     "fan_pwm": 78.0, "power": 168.0, "power_cap": 275.0,
+                     "sclk": 1050000000, "mclk": 500000000, "vdd": 1.21,
+                     "vram_used": int(3.4 * 1024 ** 3), "vram_total": 4 * 1024 ** 3,
+                     "gtt_used": 0, "gtt_total": 0},
+                    [20, 35, 60, 88, 72, 91, 85, 64, 92, 78],
+                    [(1000, "llama-server", 1), (1001, "lm-studio", 1)]),
+            DemoGpu("GeForce 7600 GS", "nouveau", (0.52, 0.78, 0.10), ["DVI-I-1", "VGA-1"],
+                    {"busy": None, "temp": 52.0, "fan_rpm": None, "fan_max": None,
+                     "fan_pwm": 34.0, "power": None, "power_cap": None,
+                     "sclk": None, "mclk": None, "vdd": None,
+                     "vram_used": None, "vram_total": None,
+                     "gtt_used": None, "gtt_total": None},
+                    [], []),
+        ]
+
+    def presenting_gpus(self):
+        return [g for g in self.gpus if g.outputs]
+
+
+
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  Snapshot (используется и в GUI, и в --once / --json)
+# ──────────────────────────────────────────────────────────────────────────────
+
+class Snapshot:
+    def __init__(self, cpu_delay=None, blocking_render=False, with_clients=True):
+        self.cpu = sample_cpu(cpu_delay)
+        self.gpus = discover_gpus()
+        clients = scan_drm_clients() if with_clients else {}
+        for g in self.gpus:
+            if blocking_render:
+                g.wait_hw()
+            g.sample(clients)
+        self.render = RENDER
+        self.render.refresh(blocking=blocking_render)
+
+    def presenting_gpus(self):
+        return [g for g in self.gpus if g.outputs]
+
+    def as_dict(self):
+        return {
+            "cpu": {
+                "total": round(self.cpu["total"], 1),
+                "freq_mhz": self.cpu["freq"],
+                "temp_c": self.cpu["temps"],
+                "ram": {
+                    "used": self.cpu["ram_used"],
+                    "total": self.cpu["ram_total"],
+                    "percent": self.cpu["ram_pct"],
+                },
+            },
+            "render": {"gl": self.render.gl, "software": self.render.gl_soft, "vulkan": self.render.vk},
+            "gpus": [
+                {
+                    "card": g.card,
+                    "pci": g.pci_addr,
+                    "driver": g.driver,
+                    "name": g.name,
+                    "outputs": g.outputs,
+                    "boot_vga": g.boot_vga,
+                    "stats": g.last_sample,
+                    "clients": [{"pid": p, "name": c} for p, c, _ in g.clients],
+                }
+                for g in self.gpus
+            ],
+        }
+
+    def as_text(self, t):
+        lines = []
+        lines.append("%s %s" % (APP_NAME, VERSION))
+        cpu = self.cpu
+        temps = [v for vs in cpu["temps"].values() for v in vs if v]
+        tstr = ("/".join("%.0f" % v for v in sorted(temps)[:2]) + "°C") if temps else "—"
+        fstr = "%.2f GHz" % (cpu["freq"] / 1000.0) if cpu["freq"] else "—"
+        lines.append("%-4s %5.1f%%  %s  %s" % (t("cpu"), cpu["total"], tstr, fstr))
+        lines.append("%-4s %5.1f%%  %s / %s" % (
+            t("ram"), cpu["ram_pct"], human_bytes(cpu["ram_used"]), human_bytes(cpu["ram_total"])))
+        pres = ", ".join("%s" % a.name for a in self.presenting_gpus()) or "—"
+        lines.append("%s: %s | GL: %s%s" % (
+            t("screen"), pres, self.render.gl, " (%s)" % t("soft") if self.render.gl_soft else ""))
+        for g in self.gpus:
+            s = g.last_sample
+            bits = []
+            bits.append("%5s%%" % (("%d" % s["busy"]) if s.get("busy") is not None else "—"))
+            if s.get("temp") is not None:
+                bits.append("%.0f°C" % s["temp"])
+            if s.get("fan_rpm"):
+                bits.append("%d %s" % (s["fan_rpm"], t("rpm")))
+            elif s.get("fan_pwm") is not None:
+                bits.append("%.0f%% %s" % (s["fan_pwm"], t("fan_pwm")))
+            if s.get("power"):
+                bits.append("%.0f W" % s["power"])
+            if s.get("vram_total"):
+                bits.append("VRAM %s/%s" % (human_bytes(s.get("vram_used")), human_bytes(s["vram_total"])))
+            lines.append("%s [%s] %s | %s | %s" % (
+                t("gpu"), g.driver, g.name, " ".join(bits),
+                "out: " + ",".join(g.outputs) if g.outputs else t("no_outputs")))
+            if g.clients:
+                lines.append("     %s: %s" % (t("clients"),
+                                              ", ".join(sorted({c for _, c, _ in g.clients}))))
+        return "\n".join(lines)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  Config
+# ──────────────────────────────────────────────────────────────────────────────
+
+def load_config():
+    cfg = json.loads(json.dumps(DEFAULTS))
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as fh:
+            user = json.load(fh)
+        if isinstance(user, dict):
+            for k, v in user.items():
+                if k == "modules" and isinstance(v, dict):
+                    cfg["modules"].update({kk: bool(vv) for kk, vv in v.items()})
+                elif k in cfg:
+                    cfg[k] = v
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def save_config(cfg):
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        tmp = CONFIG_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, CONFIG_PATH)
+    except OSError:
+        pass
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  GUI
+# ──────────────────────────────────────────────────────────────────────────────
+
+def _gui_imports():
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    gi.require_version("Pango", "1.0")
+    gi.require_version("PangoCairo", "1.0")
+    from gi.repository import Gtk, Gdk, GLib, Gio, Pango, PangoCairo
+    return Gtk, Gdk, GLib, Gio, Pango, PangoCairo
+
+
+Gtk = Gdk = GLib = Gio = Pango = PangoCairo = None
+WEIGHTS = {}
+
+
+def load_gui():
+    global Gtk, Gdk, GLib, Gio, Pango, PangoCairo, WEIGHTS
+    Gtk, Gdk, GLib, Gio, Pango, PangoCairo = _gui_imports()
+    WEIGHTS = {
+        400: Pango.Weight.NORMAL,
+        500: Pango.Weight.MEDIUM,
+        600: Pango.Weight.SEMIBOLD,
+        700: Pango.Weight.BOLD,
+        800: Pango.Weight.HEAVY,
+    }
+
+
+class Palette:
+    bg = (0.043, 0.055, 0.075)
+    border = (1, 1, 1, 0.10)
+    text = (0.91, 0.94, 0.98)
+    dim = (0.58, 0.66, 0.78)
+    faint = (0.35, 0.41, 0.50)
+    cpu = (0.29, 0.66, 1.00)
+    ram = (0.22, 0.78, 0.64)
+    warn = (1.00, 0.70, 0.28)
+    crit = (1.00, 0.30, 0.41)
+    track = (1, 1, 1, 0.10)
+
+
+class Canvas:
+    """Маленький рисовальщик: текст (Pango), полоски, спарклайны. Умеет мерить высоту."""
+
+    def __init__(self, cr, width, scale, fonts, draw=True):
+        self.cr = cr
+        self.w = width
+        self.s = scale
+        self.fonts = fonts
+        self.draw_enabled = draw
+        self.y = 0.0
+        self._layouts = {}
+        self._measure_surface = None
+        self._measure_cr = None
+        if not draw:
+            import cairo
+            self._measure_surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1)
+            self._measure_cr = cairo.Context(self._measure_surface)
+
+    # -- text -----------------------------------------------------------------
+    def px(self, v):
+        return v * self.s
+
+    def font(self, size):
+        return "%s %d" % (self.fonts["family"], max(6, int(round(size * self.s))))
+
+    def layout(self, text, size=10.5, weight=400, mono=False):
+        key = (text, size, weight, mono)
+        lay = self._layouts.get(key)
+        if lay is not None:
+            return lay
+        cr = self.cr if self.draw_enabled else self._measure_cr
+        lay = PangoCairo.create_layout(cr)
+        desc = Pango.FontDescription(self.font(size))
+        desc.set_weight(WEIGHTS[int(weight)] if int(weight) in WEIGHTS else Pango.Weight.NORMAL)
+        if mono and self.fonts.get("mono"):
+            desc.set_family(self.fonts["mono"])
+        lay.set_font_description(desc)
+        lay.set_text(text, -1)
+        self._layouts[key] = lay
+        return lay
+
+    def text_size(self, text, size, weight, mono=False):
+        lay = self.layout(text, size, weight, mono)
+        ext = lay.get_pixel_extents().logical_rect
+        return ext.width, ext.height
+
+    def text(self, x, y, text, size=10.5, color=None, weight=400, align="left",
+             width=None, ellipsize=False, mono=False):
+        lay = self.layout(text, size, weight, mono)
+        if ellipsize and width:
+            lay.set_width(int(width * Pango.SCALE))
+            lay.set_ellipsize(Pango.EllipsizeMode.END)
+        else:
+            lay.set_width(-1)
+        tw = lay.get_pixel_extents().logical_rect.width
+        if align == "right":
+            x = x - tw
+        elif align == "center":
+            x = x - tw / 2.0
+        if self.draw_enabled:
+            r, g, b = color[:3]
+            a = color[3] if len(color) > 3 else 1.0
+            self.cr.set_source_rgba(r, g, b, a)
+            self.cr.move_to(x, y)
+            PangoCairo.show_layout(self.cr, lay)
+        return tw
+
+    # -- shapes ---------------------------------------------------------------
+    def _rrect(self, x, y, w, h, r):
+        cr = self.cr
+        r = min(r, h / 2.0, w / 2.0)
+        cr.new_sub_path()
+        cr.arc(x + w - r, y + r, r, -1.5708, 0)
+        cr.arc(x + w - r, y + h - r, r, 0, 1.5708)
+        cr.arc(x + r, y + h - r, r, 1.5708, 3.1416)
+        cr.arc(x + r, y + r, r, 3.1416, 4.7124)
+        cr.close_path()
+
+    def bar(self, x, y, w, h, frac, color, track=True):
+        if not self.draw_enabled:
+            return
+        if track:
+            self.cr.set_source_rgba(*Palette.track)
+            self._rrect(x, y, w, h, h / 2.0)
+            self.cr.fill()
+        frac = max(0.0, min(1.0, frac if frac is not None else 0.0))
+        if frac <= 0:
+            return
+        self.cr.set_source_rgba(*color)
+        self._rrect(x, y, max(h, w * frac), h, h / 2.0)
+        self.cr.fill()
+
+    def spark(self, x, y, w, h, values, color):
+        if not self.draw_enabled or not values:
+            return
+        n = len(values)
+        if n < 2:
+            return
+        self.cr.set_source_rgba(color[0], color[1], color[2], 0.20)
+        self.cr.move_to(x, y + h)
+        for i, v in enumerate(values):
+            px = x + w * i / (n - 1)
+            py = y + h - (h * max(0.0, min(100.0, v)) / 100.0)
+            self.cr.line_to(px, py)
+        self.cr.line_to(x + w, y + h)
+        self.cr.close_path()
+        self.cr.fill()
+        self.cr.set_source_rgba(color[0], color[1], color[2], 0.85)
+        self.cr.set_line_width(max(1.0, self.s))
+        first = True
+        for i, v in enumerate(values):
+            px = x + w * i / (n - 1)
+            py = y + h - (h * max(0.0, min(100.0, v)) / 100.0)
+            if first:
+                self.cr.move_to(px, py)
+                first = False
+            else:
+                self.cr.line_to(px, py)
+        self.cr.stroke()
+
+
+def temp_color(v, warn=75.0, crit=90.0):
+    if v is None:
+        return Palette.dim
+    if v >= crit:
+        return Palette.crit
+    if v >= warn:
+        return Palette.warn
+    return Palette.text
+
+
+class Hud:
+    """Окно HUD. Строит раскладку, рисует, обновляется по таймеру."""
+
+    M = 12          # внешний отступ
+    GAP = 8         # отступ между блоками
+    ROW = 17        # высота текстовой строки
+    BAR = 5         # толщина полоски
+    SIZE = 10.0     # базовый кегль
+    SIZE_SMALL = 8.6
+
+    def __init__(self, app, cfg, t):
+        self.app = app
+        self.cfg = cfg
+        self.t = t
+        self.scale = float(cfg.get("scale", 1.0))
+        self.width = int(cfg.get("width", 390) * self.scale)
+        self.snapshot = None
+        self.cpu_hist = deque(maxlen=180)
+        self._drag = None
+        self._pressed = False
+        self._layouts_epoch = 0
+
+        fonts = {
+            "family": "DejaVu Sans",
+            "mono": "DejaVu Sans Mono",
+        }
+        self.fonts = fonts
+
+        self.win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+        self.win.set_title(APP_NAME)
+        self.win.set_decorated(False)
+        self.win.set_resizable(False)
+        self.win.set_keep_above(True)
+        self.win.set_skip_taskbar_hint(True)
+        self.win.set_skip_pager_hint(True)
+        self.win.set_type_hint(Gdk.WindowTypeHint.UTILITY)
+        self.win.set_app_paintable(True)
+        self.win.stick()
+        screen = self.win.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual is not None:
+            self.win.set_visual(visual)
+        self.win.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+        )
+        self.win.connect("draw", self.on_draw)
+        self.win.connect("button-press-event", self.on_button_press)
+        self.win.connect("button-release-event", self.on_button_release)
+        self.win.connect("motion-notify-event", self.on_motion)
+        self.win.connect("key-press-event", self.on_key)
+        self.win.connect("delete-event", self.on_delete)
+
+        self.apply_size()
+        self.refresh(initial=True)
+        self._place()
+        self.timer = GLib.timeout_add(int(cfg.get("interval_ms", 1000)), self.tick)
+
+    def apply_size(self):
+        """Нерастягиваемое окно: размер задаётся через size request."""
+        h = self.measure_height()
+        if h != getattr(self, "_last_h", None):
+            self._last_h = h
+            self.win.set_size_request(self.width, h)
+
+    # -- placement ------------------------------------------------------------
+    def _place(self):
+        pos = self.cfg.get("position")
+        if isinstance(pos, (list, tuple)) and len(pos) == 2:
+            x, y = int(pos[0]), int(pos[1])
+        else:
+            disp = Gdk.Display.get_default()
+            mon = disp.get_primary_monitor() if hasattr(disp, "get_primary_monitor") else None
+            if mon is None and disp.get_n_monitors() > 0:
+                mon = disp.get_monitor(0)
+            wa = mon.get_workarea() if mon else None
+            x = (wa.x + wa.width - self.width - 24) if wa else 40
+            y = (wa.y + 24) if wa else 40
+        disp = Gdk.Display.get_default()
+        mon = disp.get_monitor_at_point(x, y) if disp and disp.get_n_monitors() > 0 else None
+        if mon is not None:
+            wa = mon.get_workarea()
+            x = max(wa.x, min(x, wa.x + wa.width - self.width))
+            y = max(wa.y, min(y, wa.y + wa.height - 40))
+        self.win.move(x, y)
+
+    # -- data -----------------------------------------------------------------
+    def refresh(self, initial=False):
+        mods = self.cfg.get("modules", {})
+        try:
+            snap = Snapshot(with_clients=bool(mods.get("clients", True)))
+        except Exception:
+            traceback.print_exc()
+            return
+        self.snapshot = snap
+        self.cpu_hist.append(snap.cpu["total"])
+        self._layouts_epoch += 1
+        if self._layouts_epoch > 4:
+            self._layouts_epoch = 0
+        self.apply_size()
+        self.win.queue_draw()
+
+    def tick(self):
+        _t0 = time.perf_counter()
+        self.refresh()
+        dprint("tick %.1f ms" % ((time.perf_counter() - _t0) * 1000))
+        return True
+
+    # -- menu -----------------------------------------------------------------
+    def build_menu(self):
+        m = Gtk.Menu()
+        visible = self.win.get_visible()
+
+        def item(label, cb):
+            it = Gtk.MenuItem(label=label)
+            it.connect("activate", lambda *_: cb())
+            m.append(it)
+            return it
+
+        item(self.t("menu_refresh"), lambda: self.refresh())
+        item(self.t("menu_hide") if visible else self.t("menu_show"), self.toggle)
+        m.append(Gtk.SeparatorMenuItem())
+        if self.cfg.get("compact"):
+            item(self.t("menu_full"), lambda: self.set_compact(False))
+        else:
+            item(self.t("menu_compact"), lambda: self.set_compact(True))
+
+        op = Gtk.MenuItem(label=self.t("menu_opacity"))
+        sub = Gtk.Menu()
+        for val in (0.55, 0.70, 0.86, 1.0):
+            it = Gtk.MenuItem(label="%d%%" % int(val * 100))
+            it.connect("activate", lambda _w, v=val: self.set_opacity(v))
+            sub.append(it)
+        op.set_submenu(sub)
+        m.append(op)
+
+        iv = Gtk.MenuItem(label=self.t("menu_interval"))
+        sub = Gtk.Menu()
+        for ms in (250, 500, 1000, 2000, 5000):
+            it = Gtk.MenuItem(label="%d ms" % ms)
+            it.connect("activate", lambda _w, v=ms: self.set_interval(v))
+            sub.append(it)
+        iv.set_submenu(sub)
+        m.append(iv)
+
+        lg = Gtk.MenuItem(label=self.t("menu_lang"))
+        sub = Gtk.Menu()
+        for code, label in (("ru", "Русский"), ("en", "English")):
+            it = Gtk.MenuItem(label=label)
+            it.connect("activate", lambda _w, c=code: self.set_lang(c))
+            sub.append(it)
+        lg.set_submenu(sub)
+        m.append(lg)
+
+        m.append(Gtk.SeparatorMenuItem())
+        item(self.t("menu_info"), self.refresh_render_info)
+        item(self.t("menu_snapshot"), self.save_snapshot)
+        item(self.t("menu_config"), self.open_config_dir)
+        m.append(Gtk.SeparatorMenuItem())
+        item(self.t("menu_quit"), self.quit)
+        m.show_all()
+        return m
+
+    def on_button_press(self, _w, ev):
+        if ev.button == 3:
+            menu = self.build_menu()
+            menu.popup_at_pointer(ev)
+            return True
+        if ev.button == 1:
+            if ev.type == Gdk.EventType._2BUTTON_PRESS:
+                self.set_compact(not self.cfg.get("compact"))
+                return True
+            self._pressed = True
+            root = self.win.get_window().get_root_coords(ev.x, ev.y) if self.win.get_window() else (ev.x_root, ev.y_root)
+            self._drag = (root[0], root[1],
+                          self.win.get_position()[0], self.win.get_position()[1])
+        return True
+
+    def on_motion(self, _w, ev):
+        if self._drag and self._pressed:
+            rx, ry, wx, wy = self._drag
+            nx = int(wx + (ev.x_root - rx))
+            ny = int(wy + (ev.y_root - ry))
+            self.win.move(nx, ny)
+            return True
+        return False
+
+    def on_button_release(self, _w, ev):
+        if ev.button == 1 and self._pressed:
+            self._pressed = False
+            self._drag = None
+            self.cfg["position"] = list(self.win.get_position())
+            save_config(self.cfg)
+        return True
+
+    def on_key(self, _w, ev):
+        if ev.keyval == Gdk.KEY_Escape:
+            self.win.hide()
+            return True
+        if ev.keyval in (Gdk.KEY_q, Gdk.KEY_Q) and (ev.state & Gdk.ModifierType.CONTROL_MASK):
+            self.quit()
+            return True
+        return False
+
+    def on_delete(self, *_a):
+        self.win.hide()
+        return True
+
+    def toggle(self):
+        if self.win.get_visible():
+            self.win.hide()
+        else:
+            self.win.show_all()
+            self.win.present()
+        return True
+
+    def set_compact(self, on):
+        self.cfg["compact"] = bool(on)
+        save_config(self.cfg)
+        self.apply_size()
+        self.win.queue_draw()
+
+    def set_opacity(self, val):
+        self.cfg["opacity"] = float(val)
+        save_config(self.cfg)
+        self.win.queue_draw()
+
+    def set_interval(self, ms):
+        self.cfg["interval_ms"] = int(ms)
+        save_config(self.cfg)
+        if self.timer:
+            GLib.source_remove(self.timer)
+        self.timer = GLib.timeout_add(int(ms), self.tick)
+
+    def set_lang(self, code):
+        self.cfg["lang"] = code
+        save_config(self.cfg)
+        self.t = T(code)
+
+    def snapshot_path(self):
+        pics = os.path.join(HOME, "Pictures")
+        if not os.path.isdir(pics):
+            pics = os.environ.get("XDG_CACHE_HOME", os.path.join(HOME, ".cache"))
+        return os.path.join(pics, "nekohud-%s.png" % time.strftime("%Y%m%d-%H%M%S"))
+
+    def save_snapshot(self):
+        try:
+            gw = self.win.get_window()
+            if gw is None:
+                return
+            pb = Gdk.pixbuf_get_from_window(gw, 0, 0, self.win.get_allocated_width(),
+                                            self.win.get_allocated_height())
+            if pb:
+                path = self.snapshot_path()
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                pb.savev(path, "png", [], [])
+                dprint("snapshot saved:", path)
+        except Exception:
+            traceback.print_exc()
+
+    def open_config_dir(self):
+        try:
+            os.makedirs(CONFIG_DIR, exist_ok=True)
+            subprocess.Popen(["xdg-open", CONFIG_DIR])
+        except OSError:
+            pass
+
+    def refresh_render_info(self):
+        if self.snapshot:
+            self.snapshot.render.refresh(force=True)
+            self.win.queue_draw()
+
+    def quit(self):
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = None
+        try:
+            if self.win.get_visible():
+                self.cfg["position"] = list(self.win.get_position())
+        except Exception:
+            pass
+        save_config(self.cfg)
+        self.app.quit()
+
+    # -- layout/draw ----------------------------------------------------------
+    def on_draw(self, _w, cr):
+        _t0 = time.perf_counter()
+        width = self.win.get_allocated_width()
+        if width <= 1:
+            width = self.width
+        height = self.win.get_allocated_height()
+
+        # фон
+        r, g, b = Palette.bg
+        a = float(self.cfg.get("opacity", 0.86))
+        bg = Canvas(cr, width, self.scale, self.fonts, draw=True)
+        cr.set_source_rgba(r, g, b, a)
+        bg._rrect(0.5, 0.5, width - 1, height - 1, 10 * self.scale)
+        cr.fill_preserve()
+        cr.set_line_width(1.0)
+        cr.set_source_rgba(*Palette.border)
+        cr.stroke()
+
+        canvas = Canvas(cr, width, self.scale, self.fonts, draw=True)
+        canvas.y = self.M * self.scale
+        self.build_blocks(canvas)
+        dprint("draw %.1f ms (w=%d h=%d)" % ((time.perf_counter() - _t0) * 1000, width, height))
+        return False
+
+    def build_blocks(self, c):
+        """Расчёт высоты + отрисовка одними и теми же функциями."""
+        snap = self.snapshot
+        if snap is None:
+            return
+        S = self.scale
+        m = self.M * S
+        inner_w = c.w - 2 * m
+        compact = bool(self.cfg.get("compact"))
+        mods = self.cfg.get("modules", {})
+
+        # ── header ───────────────────────────────────────────────────────────
+        y0 = c.y
+        c.text(m, y0, APP_NAME, size=self.SIZE + 1.4, color=Palette.text, weight=700)
+        gl_txt = "%s: %s" % (self.t("gl"), snap.render.gl)
+        gcol = Palette.warn if snap.render.gl_soft else Palette.ram
+        c.text(c.w - m, y0, gl_txt, size=self.SIZE_SMALL, color=gcol, align="right", mono=True,
+               width=inner_w * 0.6, ellipsize=True)
+        c.y = y0 + (self.ROW + 3) * S
+
+        # ── кто выводит изображение ─────────────────────────────────────────
+        pres = snap.presenting_gpus()
+        if pres:
+            names = ", ".join("%s (%s)" % (g.name.split("[")[0].strip(), "+".join(g.outputs)) for g in pres)
+        else:
+            names = "—"
+        c.text(m, c.y, "%s: %s" % (self.t("screen"), names), size=self.SIZE_SMALL,
+               color=Palette.dim, width=inner_w, ellipsize=True)
+        c.y += (self.ROW - 2) * S
+        if snap.render.vk and not compact:
+            vk = ", ".join(v.split(" (")[0] for v in snap.render.vk)
+            c.text(m, c.y, "%s: %s" % (self.t("vk"), vk), size=self.SIZE_SMALL - 0.8,
+                   color=Palette.faint, width=inner_w, ellipsize=True)
+            c.y += (self.ROW - 4) * S
+        if compact:
+            for g in snap.gpus:
+                self.draw_gpu_compact(c, g, m, inner_w)
+            return
+
+        # ── CPU ──────────────────────────────────────────────────────────────
+        if mods.get("cpu", True):
+            self.draw_cpu(c, m, inner_w, mods)
+
+        # ── RAM ──────────────────────────────────────────────────────────────
+        if mods.get("ram", True):
+            self.draw_ram(c, m, inner_w)
+
+        # ── разделитель ──────────────────────────────────────────────────────
+        c.y += self.GAP * 0.5 * S
+        if c.draw_enabled:
+            c.cr.set_source_rgba(1, 1, 1, 0.07)
+            c.cr.set_line_width(1)
+            c.cr.move_to(m, c.y + 0.5)
+            c.cr.line_to(c.w - m, c.y + 0.5)
+            c.cr.stroke()
+        c.y += self.GAP * 0.5 * S
+
+        # ── GPU ──────────────────────────────────────────────────────────────
+        if mods.get("gpus", True):
+            for g in snap.gpus:
+                self.draw_gpu(c, g, m, inner_w, mods)
+        else:
+            c.y += self.GAP * S
+
+        # ── footer ───────────────────────────────────────────────────────────
+        if mods.get("footer", True):
+            c.text(m, c.y, self.t("footer"), size=self.SIZE_SMALL - 1.2, color=Palette.faint,
+                   width=inner_w, ellipsize=True)
+            c.y += (self.ROW - 5) * S
+
+        c.y += m - 4 * S
+
+    # -- blocks ---------------------------------------------------------------
+    def draw_cpu(self, c, m, inner_w, mods):
+        S = self.scale
+        snap = self.snapshot
+        cpu = snap.cpu
+        pct = cpu["total"]
+        temps = [v for vs in cpu["temps"].values() for v in vs if v]
+        tmax = max(temps) if temps else None
+        fhz = cpu["freq"]
+
+        y = c.y
+        spark_w = inner_w * 0.28 if mods.get("sparkline", True) else 0
+        c.text(m, y, self.t("cpu"), size=self.SIZE, color=Palette.cpu, weight=700)
+        right = c.w - m
+        bits = []
+        plist = sorted(temps)
+        if plist:
+            tstr = "/".join("%.0f" % v for v in plist[:2]) + "°C"
+            bits.append((tstr, temp_color(max(plist), 70, 90)))
+        if fhz:
+            bits.append(("%.2f GHz" % (fhz / 1000.0), Palette.dim))
+        bits.append(("%.0f%%" % pct, Palette.text))
+        x = right
+        for text, col in reversed(bits):
+            tw = c.text(x, y, text, size=self.SIZE, color=col, align="right", mono=True)
+            x -= tw + 10 * S
+        c.y = y + self.ROW * S
+
+        # полоска + спарклайн
+        bar_w = inner_w - spark_w - (8 * S if spark_w else 0)
+        c.bar(m, c.y, bar_w, self.BAR * S, pct / 100.0, Palette.cpu)
+        if spark_w:
+            c.spark(c.w - m - spark_w, c.y - 4 * S, spark_w, (self.BAR + 8) * S,
+                    list(self.cpu_hist), Palette.cpu)
+        c.y += (self.BAR + 8) * S
+
+        # полоски по каждому потоку
+        cores = cpu["cpus"]
+        if mods.get("cores", True) and cores:
+            n = len(cores)
+            gap = 1.5 * S
+            bw = max(1.0, (inner_w - gap * (n - 1)) / n)
+            h = 9 * S
+            for i, v in (enumerate(cores) if c.draw_enabled else ()):
+                x = m + i * (bw + gap)
+                fr = max(0.0, min(1.0, v / 100.0))
+                # «тепловая» полоска: яркость = загрузка потока
+                c.cr.set_source_rgba(Palette.cpu[0], Palette.cpu[1], Palette.cpu[2],
+                                     0.14 + 0.86 * fr)
+                c._rrect(x, c.y, bw, h, min(1.5 * S, bw / 2))
+                c.cr.fill()
+            c.y += (h + 6) * S
+
+    def draw_ram(self, c, m, inner_w):
+        S = self.scale
+        cpu = self.snapshot.cpu
+        y = c.y
+        c.text(m, y, self.t("ram"), size=self.SIZE, color=Palette.ram, weight=700)
+        right = c.w - m
+        txt = "%s / %s" % (human_bytes(cpu["ram_used"]), human_bytes(cpu["ram_total"]))
+        tw = c.text(right, y, txt, size=self.SIZE, color=Palette.dim, align="right", mono=True)
+        c.text(right - tw - 10 * S, y, "%.0f%%" % cpu["ram_pct"], size=self.SIZE,
+               color=Palette.text, align="right", mono=True)
+        c.y = y + self.ROW * S
+        c.bar(m, c.y, inner_w, self.BAR * S, cpu["ram_pct"] / 100.0, Palette.ram)
+        c.y += (self.BAR + 7) * S
+
+    def draw_gpu_compact(self, c, g, m, inner_w):
+        S = self.scale
+        s = g.last_sample
+        y = c.y
+        label = g.name.split("[")[0].strip()
+        c.text(m, y, "●", size=self.SIZE, color=g.accent)
+        c.text(m + 13 * S, y, label, size=self.SIZE_SMALL + 0.6, color=Palette.text,
+               width=inner_w * 0.55, ellipsize=True)
+        pieces = []
+        pieces.append("—" if s.get("busy") is None else "%d%%" % s["busy"])
+        if s.get("temp") is not None:
+            pieces.append("%.0f°C" % s["temp"])
+        if s.get("fan_rpm"):
+            pieces.append("%d%s" % (s["fan_rpm"], self.t("rpm")))
+        elif s.get("fan_pwm") is not None:
+            pieces.append("%.0f%%" % s["fan_pwm"])
+        c.text(c.w - m, y, "  ".join(pieces), size=self.SIZE_SMALL + 0.6, color=Palette.dim,
+               align="right", mono=True)
+        c.y = y + (self.ROW - 1) * S
+
+    def draw_gpu(self, c, g, m, inner_w, mods):
+        S = self.scale
+        s = g.last_sample
+        is_present = bool(g.outputs)
+        accent = GPU_ROLE_COLORS["present"] if is_present else g.accent
+        y = c.y
+
+        # заголовок: драйвер + имя + теги
+        c.text(m, y, "●", size=self.SIZE + 1, color=accent)
+        x = m + 15 * S
+        c.text(x, y, g.driver.upper(), size=self.SIZE_SMALL, color=accent, weight=700, mono=True)
+        x += c.text_size(g.driver.upper(), self.SIZE_SMALL, 700, True)[0] + 7 * S
+        name = g.name
+        avail = c.w - m - x
+        c.text(x, y, name, size=self.SIZE, color=Palette.text, weight=600, width=avail - 52 * S,
+               ellipsize=True)
+        if is_present:
+            tag = self.t("present")
+            tw = c.text_size(tag, self.SIZE_SMALL - 0.8, 700)[0]
+            tx = c.w - m - tw - 8 * S
+            if c.draw_enabled:
+                c.cr.set_source_rgba(accent[0], accent[1], accent[2], 0.18)
+                c._rrect(tx - 4 * S, y - 1 * S, tw + 8 * S, (self.SIZE_SMALL + 4) * S, 3 * S)
+                c.cr.fill()
+            c.text(tx, y, tag, size=self.SIZE_SMALL - 0.8, color=accent, weight=700)
+        c.y = y + (self.ROW + 2) * S
+
+        # загрузка + температура + кулер + питание
+        y = c.y
+        busy = s.get("busy")
+        spark_w = inner_w * 0.22 if mods.get("sparkline", True) and busy is not None else 0
+        bar_w = inner_w - spark_w - (8 * S if spark_w else 0)
+        right = c.w - m
+        bits = []
+        if s.get("temp") is not None:
+            bits.append(("%.0f°C" % s["temp"], temp_color(s["temp"], 80, 95)))
+        if s.get("fan_rpm"):
+            bits.append(("%d %s" % (s["fan_rpm"], self.t("rpm")), Palette.dim))
+        elif s.get("fan_pwm") is not None:
+            bits.append(("%.0f%% %s" % (s["fan_pwm"], self.t("fan_pwm")), Palette.dim))
+        if s.get("power"):
+            pw = "%.0f W" % s["power"]
+            if s.get("power_cap"):
+                pw += "/%.0f" % s["power_cap"]
+            bits.append((pw, Palette.dim))
+        x = right
+        for text, col in reversed(bits):
+            tw = c.text(x, y, text, size=self.SIZE_SMALL + 0.6, color=col, align="right", mono=True)
+            x -= tw + 8 * S
+        if busy is not None:
+            c.text(x, y, "%d%%" % busy, size=self.SIZE, color=Palette.text, align="right", mono=True)
+        else:
+            c.text(x, y, "—", size=self.SIZE, color=Palette.faint, align="right")
+        c.y = y + (self.ROW - 1) * S
+
+        c.bar(m, c.y, bar_w, self.BAR * S, (busy or 0) / 100.0, accent)
+        if spark_w:
+            c.spark(c.w - m - spark_w, c.y - 3 * S, spark_w, (self.BAR + 8) * S,
+                    list(g.history), accent)
+        c.y += (self.BAR + 6) * S
+
+        if not g.caps.get("busy"):
+            c.text(m, c.y, self.t("nouveau_note") if g.driver == "nouveau" else self.t("no_load"),
+                   size=self.SIZE_SMALL - 1.2, color=Palette.faint, width=inner_w)
+            c.y += (self.ROW - 5) * S
+
+        # VRAM + частоты
+        y = c.y
+        if s.get("vram_total"):
+            used = s.get("vram_used") or 0
+            txt = "%s %s/%s" % (self.t("vram"), human_bytes(used), human_bytes(s["vram_total"]))
+            c.text(m, y, txt, size=self.SIZE_SMALL, color=Palette.dim, mono=True)
+            if s["vram_total"]:
+                frac = used / float(s["vram_total"])
+                col = Palette.warn if frac > 0.9 else Palette.ram
+                bx = m + c.text_size(txt, self.SIZE_SMALL, 400, True)[0] + 8 * S
+                c.bar(bx, y + 1.5 * S, 46 * S, 3.5 * S, frac, col)
+        clk = []
+        if s.get("sclk"):
+            clk.append("sclk %s" % human_hz(s["sclk"]))
+        if s.get("mclk"):
+            clk.append("mclk %s" % human_hz(s["mclk"]))
+        if clk:
+            c.text(c.w - m, y, " · ".join(clk), size=self.SIZE_SMALL, color=Palette.dim,
+                   align="right", mono=True, width=inner_w * 0.5, ellipsize=True)
+        c.y = y + (self.ROW - 3) * S
+
+        # выходы + клиенты
+        y = c.y
+        if g.outputs:
+            outs = "%s: %s" % (self.t("outputs"), " + ".join(g.outputs))
+            c.text(m, y, outs, size=self.SIZE_SMALL - 0.6, color=Palette.dim)
+        else:
+            c.text(m, y, self.t("no_outputs"), size=self.SIZE_SMALL - 0.6, color=Palette.faint)
+        if mods.get("clients", True) and g.clients:
+            names = sorted({comm for _pid, comm, _n in g.clients})
+            txt = "%s: %s" % (self.t("clients"), ", ".join(names))
+            c.text(c.w - m, y, txt, size=self.SIZE_SMALL - 0.6, color=Palette.dim,
+                   align="right", width=inner_w * 0.55, ellipsize=True)
+        c.y = y + (self.ROW - 4) * S + self.GAP * 0.6 * S
+
+    # -- geometry -------------------------------------------------------------
+    def measure_height(self):
+        c = Canvas(None, self.width, self.scale, self.fonts, draw=False)
+        c.y = self.M * self.scale
+        self.build_blocks(c)
+        return int(round(c.y + 2))
+
+    def on_size_request(self, *_a):
+        return self.width, self.measure_height()
+
+
+def dprint(*a):
+    if os.environ.get("NEKOHUD_DEBUG"):
+        print(*a, file=sys.stderr, flush=True)
+
+
+def ipc_path():
+    base = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    return os.path.join(base, "nekohud-%d.sock" % os.getuid())
+
+
+class Ipc:
+    """Один экземпляр: повторный запуск посылает 'toggle' уже работающему."""
+
+    def __init__(self, path):
+        self.path = path
+        self.sock = None
+        self.handler = None
+
+    def ping(self):
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(0.8)
+                s.connect(self.path)
+                s.sendall(b"toggle\n")
+            return True
+        except OSError:
+            return False
+
+    def listen(self, handler):
+        self.handler = handler
+        try:
+            if os.path.exists(self.path):
+                os.unlink(self.path)
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.bind(self.path)
+            os.chmod(self.path, 0o600)
+            s.listen(4)
+            s.setblocking(False)
+        except OSError as exc:
+            dprint("ipc listen failed:", exc)
+            return False
+        self.sock = s
+        GLib.io_add_watch(s.fileno(), GLib.IOCondition.IN, self._on_io)
+        return True
+
+    def _on_io(self, _fd, _cond):
+        try:
+            conn, _addr = self.sock.accept()
+            with conn:
+                data = conn.recv(64)
+            if data.strip() == b"toggle" and self.handler:
+                self.handler()
+        except OSError:
+            pass
+        return True
+
+    def close(self):
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+        try:
+            os.unlink(self.path)
+        except OSError:
+            pass
+
+
+class App:
+    def __init__(self, cfg, t, screenshot=None, demo=False):
+        self.cfg = cfg
+        self.t = t
+        self.screenshot = screenshot
+        self.hud = Hud(self, cfg, t)
+        if demo:
+            if self.hud.timer:
+                GLib.source_remove(self.hud.timer)
+                self.hud.timer = None
+            snap = DemoSnapshot()
+            self.hud.snapshot = snap
+            self.hud.cpu_hist = deque(snap.cpu["cpus"][:10], maxlen=180)
+            self.hud.apply_size()
+        self.hud.win.resize(self.hud.width, self.hud.measure_height())
+        self.hud.win.show_all()
+        GLib.timeout_add(250, self._fix_height)
+        if screenshot:
+            GLib.timeout_add(900, self._capture)
+
+    def _fix_height(self):
+        self.hud.win.resize(self.hud.width, self.hud.measure_height())
+        return False
+
+    def _capture(self):
+        try:
+            win = self.hud.win
+            gw = win.get_window()
+            if gw is None:
+                print("capture failed: no X window", file=sys.stderr)
+            else:
+                pb = Gdk.pixbuf_get_from_window(
+                    gw, 0, 0, win.get_allocated_width(), win.get_allocated_height())
+                if pb:
+                    pb.savev(self.screenshot, "png", [], [])
+                    print("saved %s (%dx%d)" % (self.screenshot, pb.get_width(), pb.get_height()))
+                else:
+                    print("capture failed: empty pixbuf", file=sys.stderr)
+        except Exception:
+            traceback.print_exc()
+        self.quit()
+        return False
+
+    def quit(self):
+        save_config(self.cfg)
+        Gtk.main_quit()
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  CLI
+# ──────────────────────────────────────────────────────────────────────────────
+
+USAGE = """%(name)s %(ver)s — компактный HUD для CPU и нескольких GPU
+
+Использование:
+  %(prog)s                   запустить (повторный запуск — показать/скрыть)
+  %(prog)s --once            напечатать снимок и выйти
+  %(prog)s --json            снимок в JSON
+  %(prog)s --screenshot F    сохранить окно в PNG (для проверки раскладки)
+  %(prog)s --demo [F]        то же, но на синтетических данных
+  %(prog)s --version
+"""
+
+
+def main(argv):
+    args = argv[1:]
+    prog = os.path.basename(argv[0])
+
+    if "--help" in args or "-h" in args:
+        print(USAGE % {"name": APP_NAME, "ver": VERSION, "prog": prog})
+        return 0
+    if "--version" in args:
+        print("%s %s" % (APP_NAME, VERSION))
+        return 0
+
+    if "--once" in args or "--json" in args:
+        snap = Snapshot(cpu_delay=0.25, blocking_render=True)
+        lang = detect_lang(load_config().get("lang", "auto"))
+        if "--json" in args:
+            print(json.dumps(snap.as_dict(), ensure_ascii=False, indent=2))
+        else:
+            print(snap.as_text(T(lang)))
+        return 0
+
+    screenshot = None
+    demo = False
+    if "--demo" in args:
+        i = args.index("--demo")
+        screenshot = args[i + 1] if len(args) > i + 1 and not args[i + 1].startswith("-") else "nekohud.png"
+        demo = True
+    if "--screenshot" in args:
+        i = args.index("--screenshot")
+        screenshot = args[i + 1] if len(args) > i + 1 else "nekohud.png"
+
+    try:
+        load_gui()
+    except Exception as exc:
+        print("%s: нужен python3-gi (GTK3): %s" % (APP_NAME, exc), file=sys.stderr)
+        return 2
+
+    cfg = load_config()
+    t = T(detect_lang(cfg.get("lang", "auto")))
+    ipc = Ipc(ipc_path())
+
+    if screenshot is None and not demo and ipc.ping():
+        return 0                      # уже работает — окно переключено
+
+    app = App(cfg, t, screenshot, demo=demo)
+
+    if screenshot is None:
+        ipc.listen(lambda: app.hud.toggle())
+        try:
+            GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGINT, lambda *_: (app.quit(), False)[1])
+            GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, lambda *_: (app.quit(), False)[1])
+        except (AttributeError, ValueError):
+            pass
+
+    try:
+        Gtk.main()
+    finally:
+        ipc.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
