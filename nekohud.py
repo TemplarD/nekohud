@@ -31,7 +31,7 @@ from collections import deque
 
 APP_ID = "io.github.templard.NekoHud"
 APP_NAME = "NEKOHUD"
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 
 HOME = os.path.expanduser("~")
 CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "nekohud")
@@ -1220,8 +1220,20 @@ class Hud:
 
         self.apply_size()
         self.refresh(initial=True)
-        self._place()
+        # GNOME игнорирует позицию, заданную до map: двигаем после появления окна
+        self._placed = False
+        self.win.connect("map-event", self._on_map)
         self.timer = GLib.timeout_add(int(cfg.get("interval_ms", 1000)), self.tick)
+
+    def _on_map(self, *_a):
+        if not self._placed:
+            self._placed = True
+            GLib.timeout_add(60, self._place_delayed)
+        return False
+
+    def _place_delayed(self):
+        self._place()
+        return False
 
     def apply_size(self):
         """Нерастягиваемое окно: размер задаётся через size request."""
