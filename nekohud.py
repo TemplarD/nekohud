@@ -32,7 +32,7 @@ from collections import deque
 
 APP_ID = "io.github.templard.NekoHud"
 APP_NAME = "NEKOHUD"
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 
 HOME = os.path.expanduser("~")
 CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "nekohud")
