@@ -27,6 +27,7 @@ import socket
 import subprocess
 import traceback
 import threading
+import importlib.util
 from collections import deque
 
 APP_ID = "io.github.templard.NekoHud"
@@ -36,6 +37,9 @@ VERSION = "1.1.1"
 HOME = os.path.expanduser("~")
 CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "nekohud")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+DATA_DIR = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.join(HOME, ".local", "share")), "nekohud")
+PLUGIN_DIRS = (os.path.join(DATA_DIR, "plugins"), os.path.join(CONFIG_DIR, "plugins"))
+PLUGIN_API = 1
 
 DEFAULTS = {
     "interval_ms": 1000,
@@ -45,6 +49,7 @@ DEFAULTS = {
     "compact": False,
     "width": 390,
     "position": None,        # [x, y]
+    "plugins": {},           # {"fan_control": {"enabled": true, ...}}
     "modules": {
         "cpu": True,
         "ram": True,
@@ -1087,6 +1092,12 @@ def load_config():
             for k, v in user.items():
                 if k == "modules" and isinstance(v, dict):
                     cfg["modules"].update({kk: bool(vv) for kk, vv in v.items()})
+                elif k == "plugins" and isinstance(v, dict):
+                    for pid, pcfg in v.items():
+                        if isinstance(pcfg, dict) and isinstance(cfg["plugins"].get(pid), dict):
+                            cfg["plugins"][pid].update(pcfg)
+                        else:
+                            cfg["plugins"][pid] = pcfg
                 elif k in cfg:
                     cfg[k] = v
     except (OSError, ValueError):
@@ -1103,6 +1114,142 @@ def save_config(cfg):
         os.replace(tmp, CONFIG_PATH)
     except OSError:
         pass
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  Плагины
+# ──────────────────────────────────────────────────────────────────────────────
+
+class PluginContext:
+    """Стабильное API плагина: конфиг, язык, лог, каталоги. Без внутренностей HUD."""
+
+    def __init__(self, cfg, t, demo=False):
+        self.cfg = cfg
+        self.t = t
+        self.lang = getattr(t, "lang", "ru")
+        self.demo = demo
+        self.config_dir = CONFIG_DIR
+        self.data_dir = DATA_DIR
+
+    def settings(self, pid):
+        return (self.cfg.get("plugins") or {}).get(pid) or {}
+
+    def log(self, *args):
+        dprint("[plugin]", *args)
+
+
+class PluginHost:
+    """Плагины из ~/.local/share/nekohud/plugins (установленные) и ~/.config/nekohud/plugins.
+
+    Контракт: PLUGIN = {"id", "name", "api", "version"} + class Plugin с
+    необязательными setup(ctx) / tick(snap) / block(canvas, snap) / menu() /
+    cli(argv) / teardown(). Любая ошибка выключает только этот плагин.
+    """
+
+    def __init__(self, cfg, t, demo=False):
+        self.cfg = cfg
+        self.ctx = PluginContext(cfg, t, demo)
+        self.items = []
+        self.errors = []
+
+    def load(self):
+        seen = set()
+        for d in PLUGIN_DIRS:
+            for path in sorted(glob.glob(os.path.join(d, "*.py"))):
+                name = os.path.basename(path)[:-3]
+                if name.startswith("_") or name in seen:
+                    continue
+                seen.add(name)          # пользовательский каталог перекрывает установленный
+                self._load_one(path, name)
+        return self
+
+    def _load_one(self, path, name):
+        try:
+            spec = importlib.util.spec_from_file_location("nekohud_plugin_%s" % name, path)
+            if spec is None or spec.loader is None:
+                raise RuntimeError("не удалось создать import spec")
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            meta = getattr(mod, "PLUGIN", None)
+            if not isinstance(meta, dict) or not meta.get("id"):
+                raise RuntimeError("нет манифеста PLUGIN = {...}")
+            if int(meta.get("api", 0)) != PLUGIN_API:
+                raise RuntimeError("api=%s, поддерживается %s" % (meta.get("api"), PLUGIN_API))
+            settings = (self.cfg.get("plugins") or {}).get(meta["id"]) or {}
+            if settings.get("enabled", True) is False:
+                dprint("[plugin] %s отключён в config.json" % meta["id"])
+                return
+            cls = getattr(mod, "Plugin", None)
+            if cls is None:
+                raise RuntimeError("нет class Plugin")
+            obj = cls()
+            setup = getattr(obj, "setup", None)
+            if callable(setup):
+                setup(self.ctx)
+            self.items.append({"id": meta["id"], "meta": meta, "plugin": obj, "path": path})
+            dprint("[plugin] %s <- %s" % (meta["id"], path))
+        except Exception as exc:
+            self.errors.append((name, str(exc)))
+            print("не загружен плагин %s: %s" % (name, exc), file=sys.stderr)
+
+    def _drop(self, it, where):
+        traceback.print_exc()
+        self.errors.append((it["id"], where))
+        try:
+            it["plugin"].teardown()
+        except Exception:
+            traceback.print_exc()
+        if it in self.items:
+            self.items.remove(it)
+
+    def tick(self, snap):
+        for it in list(self.items):
+            try:
+                it["plugin"].tick(snap)
+            except Exception:
+                self._drop(it, "tick")
+
+    def draw(self, canvas, snap):
+        for it in list(self.items):
+            try:
+                it["plugin"].block(canvas, snap)
+            except Exception:
+                self._drop(it, "block")
+
+    def menu(self):
+        out = []
+        for it in list(self.items):
+            try:
+                for entry in it["plugin"].menu() or []:
+                    out.append(entry)
+            except Exception:
+                self._drop(it, "menu")
+        return out
+
+    def cli(self, argv):
+        """Первый плагин, вернувший число, задаёт код выхода."""
+        for it in list(self.items):
+            fn = getattr(it["plugin"], "cli", None)
+            if not callable(fn):
+                continue
+            try:
+                rc = fn(argv)
+            except SystemExit as exc:
+                return int(exc.code or 0)
+            except Exception:
+                traceback.print_exc()
+                return 2
+            if rc is not None:
+                return int(rc)
+        return None
+
+    def teardown(self):
+        for it in list(self.items):
+            try:
+                it["plugin"].teardown()
+            except Exception:
+                traceback.print_exc()
+        self.items = []
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1326,7 +1473,7 @@ class Hud:
     SIZE = 10.0     # базовый кегль
     SIZE_SMALL = 8.6
 
-    def __init__(self, app, cfg, t):
+    def __init__(self, app, cfg, t, demo=False):
         self.app = app
         self.cfg = cfg
         self.t = t
@@ -1338,6 +1485,11 @@ class Hud:
         self._pressed = False
         self._moved = False          # позиция сохраняется только после реального перетаскивания
         self._layouts_epoch = 0
+        self.plugins = PluginHost(cfg, t, demo=demo)
+        try:
+            self.plugins.load()
+        except Exception:
+            traceback.print_exc()
 
         fonts = {
             "family": "DejaVu Sans",
@@ -1426,6 +1578,7 @@ class Hud:
             return
         self.snapshot = snap
         self.cpu_hist.append(snap.cpu["total"])
+        self.plugins.tick(snap)
         self._layouts_epoch += 1
         if self._layouts_epoch > 4:
             self._layouts_epoch = 0
@@ -1485,6 +1638,11 @@ class Hud:
         m.append(lg)
 
         m.append(Gtk.SeparatorMenuItem())
+        pmenu = self.plugins.menu()
+        if pmenu:
+            for label, cb in pmenu:
+                item(label, cb)
+            m.append(Gtk.SeparatorMenuItem())
         item(self.t("menu_info"), self.refresh_render_info)
         item(self.t("menu_snapshot"), self.save_snapshot)
         item(self.t("menu_config"), self.open_config_dir)
@@ -1614,6 +1772,7 @@ class Hud:
                 self.cfg["position"] = list(self.win.get_position())
         except Exception:
             pass
+        self.plugins.teardown()
         save_config(self.cfg)
         self.app.quit()
 
@@ -1713,6 +1872,10 @@ class Hud:
                 self.draw_gpu(c, g, m, inner_w, mods)
         else:
             c.y += self.GAP * S
+
+        # ── блоки плагинов ───────────────────────────────────────────────────
+        if self.plugins.items:
+            self.plugins.draw(c, snap)
 
         # ── footer ───────────────────────────────────────────────────────────
         if mods.get("footer", True):
@@ -2029,7 +2192,7 @@ class App:
         self.cfg = cfg
         self.t = t
         self.screenshot = screenshot
-        self.hud = Hud(self, cfg, t)
+        self.hud = Hud(self, cfg, t, demo=demo)
         if demo:
             if self.hud.timer:
                 GLib.source_remove(self.hud.timer)
@@ -2082,6 +2245,11 @@ USAGE = """%(name)s %(ver)s — компактный HUD для CPU и неск�
   %(prog)s                   запустить (повторный запуск — показать/скрыть)
   %(prog)s --once            напечатать снимок и выйти
   %(prog)s --json            снимок в JSON
+  %(prog)s --fans            каналы кулеров (плагин fan_control)
+  %(prog)s --fans --json     то же в JSON
+  %(prog)s --fan ID 45       ручной режим, процент (0..100)
+  %(prog)s --fan ID auto     вернуть автоматику
+  %(prog)s --fan ID curve    применить кривую из fans.json
   %(prog)s --screenshot F    сохранить окно в PNG (для проверки раскладки)
   %(prog)s --demo [F]        то же, но на синтетических данных
   %(prog)s --version
@@ -2098,6 +2266,18 @@ def main(argv):
     if "--version" in args:
         print("%s %s" % (APP_NAME, VERSION))
         return 0
+
+    # CLI плагинов работает без GUI (нужен только конфиг)
+    if any(a in args for a in ("--fans", "--fan", "--fan-auto", "--fan-curve")):
+        cfg = load_config()
+        t = T(detect_lang(cfg.get("lang", "auto")))
+        host = PluginHost(cfg, t)
+        host.load()
+        try:
+            rc = host.cli(args)
+        finally:
+            host.teardown()
+        return rc if rc is not None else 1
 
     if "--once" in args or "--json" in args:
         snap = Snapshot(cpu_delay=0.25, blocking_render=True)
@@ -2136,8 +2316,8 @@ def main(argv):
     if screenshot is None:
         ipc.listen(lambda: app.hud.toggle())
         try:
-            GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGINT, lambda *_: (app.quit(), False)[1])
-            GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, lambda *_: (app.quit(), False)[1])
+            GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGINT, lambda *_: (app.hud.quit(), False)[1])
+            GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, lambda *_: (app.hud.quit(), False)[1])
         except (AttributeError, ValueError):
             pass
 
