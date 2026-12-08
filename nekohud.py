@@ -596,6 +596,63 @@ def cpu_packages():
     return pkgs
 
 
+_CPU_MODELS = {"map": {}, "at": 0.0}
+
+
+def cpu_models():
+    """{физический сокет: 'model name'} из /proc/cpuinfo. Кэш 5 минут."""
+    now = time.time()
+    if _CPU_MODELS["map"] and (now - _CPU_MODELS["at"]) < 300:
+        return _CPU_MODELS["map"]
+    models, cur, fallback = {}, {}, None
+
+    def flush(block):
+        nonlocal fallback
+        name = block.get("model name")
+        if not name:
+            return
+        pkg = block.get("physical id")
+        pkg = int(pkg) if pkg and pkg.isdigit() else 0
+        models.setdefault(pkg, name)
+        fallback = fallback or name
+
+    try:
+        with open("/proc/cpuinfo", "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    flush(cur)
+                    cur = {}
+                    continue
+                key, _, val = line.partition(":")
+                key = key.strip()
+                if key in ("model name", "physical id"):
+                    cur[key] = " ".join(val.split())
+        flush(cur)
+    except OSError:
+        pass
+    if not models and fallback:
+        models = {0: fallback}
+    _CPU_MODELS["map"] = models
+    _CPU_MODELS["at"] = now
+    return models
+
+
+_CPU_CORE_IDS = {"ids": [], "at": 0.0}
+
+
+def cpu_core_ids():
+    """Номер физического ядра внутри сокета для каждого логического CPU."""
+    now = time.time()
+    if _CPU_CORE_IDS["ids"] and (now - _CPU_CORE_IDS["at"]) < 300:
+        return _CPU_CORE_IDS["ids"]
+    n = os.cpu_count() or 0
+    ids = [read_int("/sys/devices/system/cpu/cpu%d/topology/core_id" % i) for i in range(n)]
+    _CPU_CORE_IDS["ids"] = ids
+    _CPU_CORE_IDS["at"] = now
+    return ids
+
+
 _FREQ_PATHS = {"paths": [], "at": 0.0}
 
 
@@ -729,6 +786,51 @@ def cpu_package_temps():
     return temps
 
 
+_CORE_TEMP_PATHS = {"paths": {}, "at": 0.0}
+
+
+def cpu_core_temp_paths():
+    """{(пакет, ядро): путь temp*_input} из coretemp. Кэш на минуту."""
+    now = time.time()
+    if _CORE_TEMP_PATHS["paths"] and (now - _CORE_TEMP_PATHS["at"]) < 60:
+        return _CORE_TEMP_PATHS["paths"]
+    paths = {}
+    for h in glob.glob("/sys/class/hwmon/hwmon*"):
+        chip = read_text(os.path.join(h, "name"))
+        if chip != "coretemp":
+            continue
+        pkg = None
+        inputs = glob.glob(os.path.join(h, "temp*_input"))
+        for p in inputs:
+            label = read_text(p[:-6] + "_label") or ""
+            if label.startswith("Package id "):
+                tail = label[len("Package id "):].strip()
+                if tail.isdigit():
+                    pkg = int(tail)
+                break
+        if pkg is None:
+            continue
+        for p in inputs:
+            label = read_text(p[:-6] + "_label") or ""
+            if label.startswith("Core "):
+                tail = label[len("Core "):].strip()
+                if tail.isdigit():
+                    paths[(pkg, int(tail))] = p
+    _CORE_TEMP_PATHS["paths"] = paths
+    _CORE_TEMP_PATHS["at"] = now
+    return paths
+
+
+def cpu_core_temps():
+    """{(пакет, ядро): °C} — для цвета квадратиков потоков."""
+    out = {}
+    for key, p in cpu_core_temp_paths().items():
+        v = read_int(p)
+        if v is not None:
+            out[key] = v / 1000.0
+    return out
+
+
 def sample_cpu(delay=None):
     import psutil
     if delay:
@@ -746,6 +848,13 @@ def sample_cpu(delay=None):
 
     freqs = cpu_freqs_mhz()
     temps = cpu_package_temps()
+    core_t = cpu_core_temps()
+    core_ids = cpu_core_ids()
+    models = cpu_models()
+    cpu_temps = []
+    for i in range(len(pkgs)):
+        cid = core_ids[i] if i < len(core_ids) else None
+        cpu_temps.append(core_t.get((pkgs[i], cid)) if cid is not None else None)
 
     # агрегируем по физическим сокетам (по сумме тиков, а не средним процентов)
     group = {}
@@ -769,6 +878,7 @@ def sample_cpu(delay=None):
             "temp": temps.get(pkg),
             "cores": g["cores"],
             "freq": (sum(fl) / len(fl)) if fl else None,
+            "model": models.get(pkg),
         })
 
     valid = [f for f in freqs if f]
@@ -778,6 +888,9 @@ def sample_cpu(delay=None):
         "total": total,
         "freq": (sum(valid) / len(valid)) if valid else None,
         "temps": temps,
+        "cpu_temps": cpu_temps,
+        "model": models.get(0) or (sorted(models.values())[0] if models else None),
+        "models": models,
         "packages": packages,
         "ram_used": vm.used,
         "ram_total": vm.total,
@@ -823,11 +936,19 @@ class DemoSnapshot:
             "cpus": [12, 44, 8, 61, 3, 27, 55, 9, 18, 72, 5, 33, 41, 7, 23, 64,
                      11, 38, 2, 49, 15, 58, 6, 29, 44, 10, 66, 21, 4, 35, 52, 8,
                      25, 61, 13, 47, 3, 31, 56, 9],
+            "cpu_temps": [14, 22, 24, 31, 35, 38, 41, 44, 46, 48, 50, 52, 54, 56, 58, 59,
+                          61, 63, 64, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 78, 80,
+                          82, 84, 27, 29, 33, 36, 43, 47],
             "freq": 3120.0,
             "temps": {0: 47.0, 1: 49.0},
+            "model": "Intel(R) Xeon(R) CPU E5-2666 v3 @ 2.90GHz",
+            "models": {0: "Intel(R) Xeon(R) CPU E5-2666 v3 @ 2.90GHz",
+                       1: "Intel(R) Xeon(R) CPU E5-2666 v3 @ 2.90GHz"},
             "packages": [
-                {"id": 0, "load": 41.0, "temp": 47.0, "cores": 20, "freq": 3180.0},
-                {"id": 1, "load": 33.0, "temp": 49.0, "cores": 20, "freq": 3040.0},
+                {"id": 0, "load": 41.0, "temp": 47.0, "cores": 20, "freq": 3180.0,
+                 "model": "Intel(R) Xeon(R) CPU E5-2666 v3 @ 2.90GHz"},
+                {"id": 1, "load": 33.0, "temp": 49.0, "cores": 20, "freq": 3040.0,
+                 "model": "Intel(R) Xeon(R) CPU E5-2666 v3 @ 2.90GHz"},
             ],
             "ram_used": 36 * 1024 ** 3,
             "ram_total": 126 * 1024 ** 3,
@@ -883,7 +1004,10 @@ class Snapshot:
             "cpu": {
                 "total": round(self.cpu["total"], 1),
                 "freq_mhz": self.cpu["freq"],
+                "model": self.cpu.get("model"),
+                "models": {str(k): v for k, v in (self.cpu.get("models") or {}).items()},
                 "temp_c": self.cpu["temps"],
+                "cpu_temps": self.cpu.get("cpu_temps"),
                 "packages": self.cpu.get("packages", []),
                 "ram": {
                     "used": self.cpu["ram_used"],
@@ -915,6 +1039,8 @@ class Snapshot:
         tstr = ("/".join("%.0f" % v for v in sorted(temps)[:2]) + "°C") if temps else "—"
         fstr = "%.2f GHz" % (cpu["freq"] / 1000.0) if cpu["freq"] else "—"
         lines.append("%-4s %5.1f%%  %s  %s" % (t("cpu"), cpu["total"], tstr, fstr))
+        if cpu.get("model"):
+            lines.append("     %s" % cpu["model"])
         if len(cpu.get("packages") or []) > 1:
             for pk in cpu["packages"]:
                 extra = ("  %.0f°C" % pk["temp"]) if pk.get("temp") is not None else ""
@@ -1151,6 +1277,33 @@ def core_color(fr):
         return (0.24 + 0.08 * t, 0.46 + 0.40 * t, 0.88 + 0.10 * t)
     t = (fr - 0.5) / 0.5
     return (0.32 + 0.68 * t, 0.86 - 0.14 * t, 0.98 - 0.72 * t)
+
+
+def core_temp_color(t):
+    """Температура ядра -> цвет квадратика.
+
+    20 °C — синий, 60 °C — красный, выше уходит в фиолетовый и розовый,
+    ниже 20 °C — в голубой и белый. Заполнение по-прежнему = загрузка.
+    """
+    import colorsys
+    if t is None:
+        return Palette.dim
+    if t < 20.0:
+        k = max(0.0, min(1.0, (20.0 - t) / 15.0))      # 5 °C и ниже — почти белый
+        h = (240.0 - 45.0 * k) / 360.0                  # 240 синий -> 195 голубой
+        s = 1.0 - 0.88 * k
+        v = 1.0
+    elif t <= 60.0:
+        h = (240.0 - 240.0 * (t - 20.0) / 40.0) / 360.0  # синий -> циан -> зелёный -> жёлтый -> красный
+        s, v = 0.95, 1.0
+    elif t <= 75.0:
+        h = (360.0 - 60.0 * (t - 60.0) / 15.0) / 360.0   # красный -> малиновый -> фиолетовый
+        s = 0.95 - 0.15 * (t - 60.0) / 15.0
+        v = 1.0
+    else:
+        h, v = 300.0 / 360.0, 1.0                        # фиолетовый, дальше выцветает в розовый
+        s = max(0.45, 0.80 - 0.35 * (t - 75.0) / 15.0)
+    return colorsys.hsv_to_rgb(h % 1.0, s, v)
 
 
 def temp_color(v, warn=75.0, crit=90.0):
@@ -1581,7 +1734,16 @@ class Hud:
 
         y = c.y
         spark_w = inner_w * 0.28 if mods.get("sparkline", True) else 0
-        c.text(m, y, self.t("cpu"), size=self.SIZE, color=Palette.cpu, weight=700)
+        cpu_lbl_w = c.text(m, y, self.t("cpu"), size=self.SIZE, color=Palette.cpu, weight=700)
+        models = cpu.get("models") or {}
+        uniq = sorted(set(models.values()))
+        model = cpu.get("model") or ""
+        if uniq:
+            model = uniq[0] if len(uniq) == 1 else " · ".join(uniq)
+            if len(uniq) == 1 and len(models) > 1:
+                model = "%s ×%d" % (model, len(models))
+            c.text(m + cpu_lbl_w + 8 * S, y + 1.0 * S, model, size=self.SIZE_SMALL - 0.6,
+                   color=Palette.faint, width=inner_w * 0.46, ellipsize=True)
         right = c.w - m
         bits = []
         plist = sorted(temps)
@@ -1605,13 +1767,14 @@ class Hud:
                     list(self.cpu_hist), Palette.cpu)
         c.y += (self.BAR + 8) * S
 
-        # полоски по каждому потоку
+        # полоски по каждому потоку: высота = загрузка, цвет = температура ядра
         cores = cpu["cpus"]
         if mods.get("cores", True) and cores:
             n = len(cores)
             gap = 1.5 * S
             bw = max(1.0, (inner_w - gap * (n - 1)) / n)
             h = 12 * S
+            ct = cpu.get("cpu_temps") or []
             for i, v in (enumerate(cores) if c.draw_enabled else ()):
                 x = m + i * (bw + gap)
                 fr = max(0.0, min(1.0, v / 100.0))
@@ -1620,8 +1783,9 @@ class Hud:
                 c._rrect(x, c.y, bw, h, min(2 * S, bw / 2))
                 c.cr.fill()
                 fh = max(1.6 * S, h * fr)      # даже у спящего потока виден цветной «пятак»
-                col = core_color(fr)
-                c.cr.set_source_rgba(col[0], col[1], col[2], 0.55 + 0.4 * fr)
+                tv = ct[i] if i < len(ct) else None
+                col = core_temp_color(tv) if tv is not None else core_color(fr)
+                c.cr.set_source_rgba(col[0], col[1], col[2], 0.45 + 0.55 * fr)
                 c._rrect(x, c.y + h - fh, bw, fh, min(2 * S, bw / 2))
                 c.cr.fill()
             c.y += (h + 6) * S
