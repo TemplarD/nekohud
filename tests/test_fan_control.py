@@ -195,6 +195,70 @@ class TestWrite(Base):
         self.assertEqual(self.fake.read(hw, "pwm1_enable"), "2")
 
 
+class TestExitPolicy(Base):
+    def test_default_saved_and_validated(self):
+        self.fake.add_card("0000:81:00.0", "amdgpu", 255)
+        eng = self.engine()
+        self.assertEqual(eng.on_exit_policy(), "hold")
+        eng.set_on_exit("auto")
+        self.assertEqual(self.engine().on_exit_policy(), "auto")   # пережило перезагрузку конфига
+        with self.assertRaises(ValueError):
+            eng.set_on_exit("nope")
+
+    def test_active_channels(self):
+        self.fake.add_card("0000:81:00.0", "amdgpu", 255)
+        self.fake.add_card("0000:03:00.0", "nouveau", 100, rpm=False)
+        eng = self.engine()
+        self.assertEqual(eng.active_channels(), [])
+        eng.set_mode(eng.channels[0].id, "manual", 40)
+        self.assertEqual([ch.id for ch in eng.active_channels()], [eng.channels[0].id])
+
+
+class TestPluginTeardown(Base):
+    class Ctx:
+        def __init__(self, config_dir):
+            self.config_dir = config_dir
+            self.demo = False
+            self.lang = "ru"
+
+        def t(self, key):
+            return key
+
+    def test_policy_auto_restores(self):
+        hw = self.fake.add_card("0000:81:00.0", "amdgpu", 255)
+        p = fc.Plugin()
+        p.setup(self.Ctx(self.cfgdir))
+        p.engine.discover()
+        p.engine.load()
+        p.engine.set_on_exit("auto")
+        p.engine.set_mode(p.engine.channels[0].id, "manual", 40)
+        self.assertEqual(self.fake.read(hw, "pwm1_enable"), "1")
+        p.teardown()
+        self.assertEqual(self.fake.read(hw, "pwm1_enable"), "2")
+
+    def test_policy_keep_leaves_speed(self):
+        hw = self.fake.add_card("0000:81:00.0", "amdgpu", 255)
+        p = fc.Plugin()
+        p.setup(self.Ctx(self.cfgdir))
+        p.engine.discover()
+        p.engine.load()
+        p.engine.set_on_exit("keep")
+        p.engine.set_mode(p.engine.channels[0].id, "manual", 40)
+        p.teardown()
+        self.assertEqual(self.fake.read(hw, "pwm1_enable"), "1")
+
+    def test_hold_falls_back_to_auto_without_script(self):
+        hw = self.fake.add_card("0000:81:00.0", "amdgpu", 255)
+        p = fc.Plugin()
+        p.setup(self.Ctx(self.cfgdir))
+        p.engine.discover()
+        p.engine.load()
+        p.engine.set_on_exit("hold")
+        p.engine.set_mode(p.engine.channels[0].id, "manual", 40)
+        p.teardown()          # sys.argv[0] тестового раннера не умеет --fan-hold
+        self.assertEqual(self.fake.read(hw, "pwm1_enable"), "2")
+
+
 class TestPermission(Base):
     def test_readonly_channel_is_reported(self):
         hw = self.fake.add_card("0000:81:00.0", "amdgpu", 255)

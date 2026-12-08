@@ -32,7 +32,7 @@ from collections import deque
 
 APP_ID = "io.github.templard.NekoHud"
 APP_NAME = "NEKOHUD"
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 HOME = os.path.expanduser("~")
 CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "nekohud")
@@ -1196,7 +1196,12 @@ class PluginHost:
         traceback.print_exc()
         self.errors.append((it["id"], where))
         try:
-            it["plugin"].teardown()
+            it["plugin"].teardown(emergency=True)
+        except TypeError:
+            try:
+                it["plugin"].teardown()
+            except Exception:
+                traceback.print_exc()
         except Exception:
             traceback.print_exc()
         if it in self.items:
@@ -2268,7 +2273,7 @@ def main(argv):
         return 0
 
     # CLI плагинов работает без GUI (нужен только конфиг)
-    if any(a in args for a in ("--fans", "--fan", "--fan-auto", "--fan-curve")):
+    if any(a in args for a in ("--fans", "--fan", "--fan-auto", "--fan-curve", "--fan-hold")):
         cfg = load_config()
         t = T(detect_lang(cfg.get("lang", "auto")))
         host = PluginHost(cfg, t)

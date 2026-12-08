@@ -15,6 +15,8 @@ pwmN, и работает по возможностям этого канала:
 import glob
 import json
 import os
+import signal
+import socket
 import subprocess
 import sys
 import time
@@ -50,6 +52,13 @@ STRINGS = {
         "unknown_channel": "канал не найден: %s",
         "set_ok": "%s → %s",
         "saved": "сохранено в fans.json",
+        "on_exit": "При выходе:",
+        "exit_hold": "контроль в фоне",
+        "exit_keep": "оставить скорость",
+        "exit_auto": "вернуть авто",
+        "hold_started": "фоновый контроль запущен",
+        "hold_failed": "фон не запустился — вернул авто",
+        "hold_on": "фон",
         "hint": "Управление кулерами доступно только при наличии прав на pwmN.",
         "footer": "Ползунок задаёт процент, «Применить» пишет в железо",
     },
@@ -74,6 +83,13 @@ STRINGS = {
         "unknown_channel": "channel not found: %s",
         "set_ok": "%s → %s",
         "saved": "saved to fans.json",
+        "on_exit": "On exit:",
+        "exit_hold": "keep controlling in background",
+        "exit_keep": "keep speed",
+        "exit_auto": "restore auto",
+        "hold_started": "background control started",
+        "hold_failed": "background control failed — restored auto",
+        "hold_on": "bg",
         "hint": "Fan control requires write access to pwmN.",
         "footer": "The slider sets percent, Apply writes to hardware",
     },
@@ -91,6 +107,7 @@ CH_DEFAULTS = {
 }
 
 GLOBAL_DEFAULTS = {"poll_ms": 1000}
+DEFAULT_ON_EXIT = "hold"        # hold | keep | auto
 
 TEMP_PREFERENCE = ("edge", "junction", "hotspot", "composite", "gpu", "temp1")
 
@@ -412,6 +429,20 @@ class Engine:
             if ch.id in self.controlled:
                 self.restore(ch.id)
 
+    # -- exit policy ---------------------------------------------------------
+    def on_exit_policy(self):
+        pol = self.cfg.get("on_exit", DEFAULT_ON_EXIT)
+        return pol if pol in ("hold", "keep", "auto") else DEFAULT_ON_EXIT
+
+    def set_on_exit(self, policy):
+        if policy not in ("hold", "keep", "auto"):
+            raise ValueError(policy)
+        self.cfg["on_exit"] = policy
+        self.save()
+
+    def active_channels(self):
+        return [ch for ch in self.channels if self.ch_cfg(ch).get("mode", "auto") != "auto"]
+
     # -- write ---------------------------------------------------------------
     def _cap(self, ch, pct, c):
         pct = _clamp(pct, float(c.get("floor_pct", 0) or 0), float(c.get("max_pct", 100)))
@@ -517,6 +548,8 @@ class Plugin:
         self.engine = Engine(ctx.config_dir, demo=ctx.demo).load()
         self._win = None
         self._timer = None
+        self._hold_active = False
+        self._hold_pidfile = os.path.join(ctx.config_dir, "fan-hold.pid")
 
     # -- HUD ----------------------------------------------------------------
     def _label(self, r):
@@ -542,7 +575,10 @@ class Plugin:
         S = c.s
         m = 12 * S
         y = c.y
-        c.text(m, y, self.s["block"], size=8.6, color=(0.42, 0.52, 0.66), weight=700)
+        title = self.s["block"]
+        if self._hold_active:
+            title += " · %s" % self.s["hold_on"]
+        c.text(m, y, title, size=8.6, color=(0.42, 0.52, 0.66), weight=700)
         c.y = y + (17 - 3) * S
         for r in chans:
             y = c.y
@@ -566,18 +602,113 @@ class Plugin:
             self.engine.discover()
             self.engine.load()
         self.engine.tick()
+        self._hold_active = self._hold_alive()
 
-    def teardown(self):
+    def teardown(self, emergency=False):
+        """Выход: политика on_exit — hold (фон), keep (оставить), auto (вернуть авто)."""
         try:
-            self.engine.restore_all()
+            active = self.engine.active_channels() if self.engine.channels else []
+            if emergency or self.ctx.demo or not active:
+                self.engine.restore_all()
+            elif self.engine.on_exit_policy() == "auto":
+                self.engine.restore_all()
+            elif self.engine.on_exit_policy() == "keep":
+                pass                                   # оставляем как есть
+            elif not self._spawn_hold():
+                self.engine.restore_all()              # фон не поднялся — безопасный откат
         except Exception:
             traceback.print_exc()
+            try:
+                self.engine.restore_all()
+            except Exception:
+                pass
         if self._win is not None:
             try:
                 self._win.destroy()
             except Exception:
                 pass
             self._win = None
+
+    # -- background hold -----------------------------------------------------
+    def _hold_pid(self):
+        try:
+            return int(_rd(self._hold_pidfile) or 0) or None
+        except ValueError:
+            return None
+
+    def _hold_alive(self):
+        pid = self._hold_pid()
+        if not pid:
+            return False
+        try:
+            with open("/proc/%d/cmdline" % pid, "rb") as fh:
+                return b"--fan-hold" in fh.read()
+        except OSError:
+            return False
+
+    @staticmethod
+    def _hud_socket():
+        base = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+        return os.path.join(base, "nekohud-%d.sock" % os.getuid())
+
+    def _hud_alive(self):
+        path = self._hud_socket()
+        if not os.path.exists(path):
+            return False
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(0.4)
+                s.connect(path)
+            return True
+        except OSError:
+            return False
+
+    def _hold_log(self, msg):
+        path = os.path.join(self.ctx.config_dir, "fan-hold.log")
+        try:
+            if os.path.exists(path) and os.path.getsize(path) > 64 * 1024:
+                os.replace(path, path + ".1")
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+        except OSError:
+            pass
+
+    def _spawn_hold(self):
+        """Отцепить фоновый цикл, который продолжит кривую после выхода HUD."""
+        if self._hold_alive():
+            return True
+        script = os.path.abspath(sys.argv[0]) if getattr(sys, "argv", None) else ""
+        if not script or not os.path.exists(script):
+            return False
+        log_path = os.path.join(self.ctx.config_dir, "fan-hold.log")
+        try:
+            with open(log_path, "ab") as log:
+                subprocess.Popen([sys.executable, script, "--fan-hold"],
+                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                 start_new_session=True, close_fds=True)
+        except OSError:
+            return False
+        for _ in range(15):
+            if self._hold_alive():
+                return True
+            time.sleep(0.1)
+        return self._hold_alive()
+
+    def _stop_hold(self):
+        pid = self._hold_pid()
+        if pid:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+            for _ in range(20):
+                if not self._hold_alive():
+                    break
+                time.sleep(0.05)
+        try:
+            os.unlink(self._hold_pidfile)
+        except OSError:
+            pass
 
     # -- actions -------------------------------------------------------------
     def restore_all(self):
@@ -607,6 +738,26 @@ class Plugin:
         head.set_xalign(0.0)
         head.set_markup("<b>%s</b>\n<small>%s</small>" % (t["menu"], t["hint"]))
         box.pack_start(head, False, False, 0)
+
+        polrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        pol_lbl = Gtk.Label(label=t["on_exit"])
+        pol_lbl.set_xalign(0.0)
+        polrow.pack_start(pol_lbl, False, False, 0)
+        pol = Gtk.ComboBoxText()
+        for pid_, label in (("hold", t["exit_hold"]), ("keep", t["exit_keep"]),
+                            ("auto", t["exit_auto"])):
+            pol.append(pid_, label)
+        pol.set_active_id(self.engine.on_exit_policy())
+        polrow.pack_start(pol, False, False, 0)
+        box.pack_start(polrow, False, False, 0)
+
+        def do_policy(w):
+            try:
+                self.engine.set_on_exit(w.get_active_id() or "hold")
+            except Exception:
+                traceback.print_exc()
+
+        pol.connect("changed", do_policy)
 
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
@@ -741,7 +892,73 @@ class Plugin:
         return self.s[key]
 
     # -- CLI ----------------------------------------------------------------
+    def _cfg_mtime(self):
+        try:
+            return os.stat(self.engine.config_path).st_mtime
+        except OSError:
+            return 0.0
+
+    def _run_hold(self):
+        """Фоновый цикл после выхода HUD: продолжает кривую/ручной процент."""
+        if self._hold_alive() and self._hold_pid() != os.getpid():
+            print("фоновый контроль уже работает (pid %s)" % self._hold_pid(), file=sys.stderr)
+            return 0
+        os.makedirs(os.path.dirname(self._hold_pidfile), exist_ok=True)
+        with open(self._hold_pidfile, "w", encoding="utf-8") as fh:
+            fh.write(str(os.getpid()))
+        stop = {"now": False}
+
+        def _term(*_a):
+            stop["now"] = True
+
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            try:
+                signal.signal(sig, _term)
+            except (ValueError, OSError):
+                pass
+
+        eng = self.engine
+        eng.discover()
+        eng.load()
+        self._hold_log("start pid=%d" % os.getpid())
+        deadline = time.time() + 3.0          # дать HUD закрыть сокет
+        last_cfg = self._cfg_mtime()
+        last_check = time.time()
+        try:
+            while not stop["now"]:
+                if time.time() >= deadline:
+                    if self._hud_alive():
+                        self._hold_log("hud is back, exit")
+                        break
+                    if not eng.active_channels():
+                        self._hold_log("all auto, exit")
+                        break
+                eng.tick()
+                if time.time() - last_check > 5.0:
+                    m = self._cfg_mtime()
+                    if m and m != last_cfg:
+                        eng.load()
+                        last_cfg = m
+                        self._hold_log("config reloaded")
+                    last_check = time.time()
+                time.sleep(max(0.3, float(eng.cfg.get("poll_ms", 1000)) / 1000.0))
+        except Exception:
+            self._hold_log("error: %s" % traceback.format_exc().replace("\n", " | "))
+            try:
+                eng.restore_all()
+            except Exception:
+                pass
+        finally:
+            try:
+                os.unlink(self._hold_pidfile)
+            except OSError:
+                pass
+            self._hold_log("stop pid=%d" % os.getpid())
+        return 0
+
     def cli(self, argv):
+        if "--fan-hold" in argv:
+            return self._run_hold()
         if not self.engine.channels:
             self.engine.discover()
         self.engine.load()
@@ -762,6 +979,9 @@ class Plugin:
                 print("%-30s %-8s %-5s %-6s %-5s %s%s" % (
                     r["id"], r["driver"], pwm, rpm, temp, r.get("mode", "auto"),
                     "" if r.get("writable") else "  [только чтение]"))
+            if self._hold_alive():
+                print("\nфоновый контроль: pid %s (выйдет, когда HUD снова запустится)"
+                      % self._hold_pid())
             return 0
 
         if "--fan" in argv:
@@ -777,6 +997,7 @@ class Plugin:
             if not ch.writable:
                 print(self.s["no_perm"], file=sys.stderr)
                 return 3
+            self._stop_hold()          # ручная команда отменяет фоновый контроль
             if val == "auto":
                 self.engine.set_mode(cid, "auto")
                 print(self.s["set_ok"] % (cid, "auto"))
@@ -795,6 +1016,7 @@ class Plugin:
             return 0
 
         if "--fan-auto" in argv:
+            self._stop_hold()
             self.engine.restore_all()
             print(self.s["restored"])
             return 0
