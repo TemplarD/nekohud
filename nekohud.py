@@ -2273,10 +2273,7 @@ def main(argv):
         t = T(detect_lang(cfg.get("lang", "auto")))
         host = PluginHost(cfg, t)
         host.load()
-        try:
-            rc = host.cli(args)
-        finally:
-            host.teardown()
+        rc = host.cli(args)
         return rc if rc is not None else 1
 
     if "--once" in args or "--json" in args:
