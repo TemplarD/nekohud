@@ -32,7 +32,7 @@ from collections import deque
 
 APP_ID = "io.github.templard.NekoHud"
 APP_NAME = "NEKOHUD"
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 
 HOME = os.path.expanduser("~")
 CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "nekohud")
@@ -49,6 +49,8 @@ DEFAULTS = {
     "compact": False,
     "width": 390,
     "position": None,        # [x, y]
+    "always_on_top": True,
+    "tray": True,
     "plugins": {},           # {"fan_control": {"enabled": true, ...}}
     "modules": {
         "cpu": True,
@@ -87,11 +89,12 @@ STRINGS = {
         "no_outputs": "нет выходов",
         "no_load": "нет счётчика",
         "nouveau_note": "nouveau: нагрузка недоступна",
-        "footer": "ЛКМ — тащить · 2×ЛКМ — свернуть · ПКМ — меню · Esc — скрыть",
+        "footer": "ЛКМ — тащить · 2×ЛКМ — свернуть · ПКМ — меню · Esc — скрыть в трей",
         "menu_refresh": "Обновить сейчас",
-        "menu_hide": "Скрыть",
+        "menu_hide": "Скрыть в трей",
         "menu_show": "Показать",
         "menu_quit": "Выход",
+        "menu_keep_above": "Поверх всех окон",
         "menu_compact": "Компактный режим",
         "menu_full": "Полный режим",
         "menu_opacity": "Прозрачность",
@@ -129,11 +132,12 @@ STRINGS = {
         "no_outputs": "no outputs",
         "no_load": "no counter",
         "nouveau_note": "nouveau: no load counter",
-        "footer": "LMB drag · 2×LMB collapse · RMB menu · Esc hide",
+        "footer": "LMB drag · 2×LMB collapse · RMB menu · Esc hide to tray",
         "menu_refresh": "Refresh now",
-        "menu_hide": "Hide",
+        "menu_hide": "Hide to tray",
         "menu_show": "Show",
         "menu_quit": "Quit",
+        "menu_keep_above": "Always on top",
         "menu_compact": "Compact mode",
         "menu_full": "Full mode",
         "menu_opacity": "Opacity",
@@ -1495,6 +1499,11 @@ class Hud:
             self.plugins.load()
         except Exception:
             traceback.print_exc()
+        self.demo = demo
+        self.always_on_top = bool(cfg.get("always_on_top", True))
+        self.tray = None
+        self._tray_item = None
+        self._tray_menu_obj = None
 
         fonts = {
             "family": "DejaVu Sans",
@@ -1506,7 +1515,7 @@ class Hud:
         self.win.set_title(APP_NAME)
         self.win.set_decorated(False)
         self.win.set_resizable(False)
-        self.win.set_keep_above(True)
+        self.win.set_keep_above(self.always_on_top)
         self.win.set_skip_taskbar_hint(True)
         self.win.set_skip_pager_hint(True)
         self.win.set_type_hint(Gdk.WindowTypeHint.UTILITY)
@@ -1534,8 +1543,13 @@ class Hud:
         self._placed = False
         self.win.connect("map-event", self._on_map)
         self.timer = GLib.timeout_add(int(cfg.get("interval_ms", 1000)), self.tick)
+        self._init_tray()
+        if self.tray is None:
+            # без трея скрытое окно не вернуть — оставляем его в списке задач
+            self.win.set_skip_taskbar_hint(False)
 
     def _on_map(self, *_a):
+        self._sync_tray()
         if not self._placed:
             self._placed = True
             GLib.timeout_add(60, self._place_delayed)
@@ -1551,6 +1565,117 @@ class Hud:
         if h != getattr(self, "_last_h", None):
             self._last_h = h
             self.win.set_size_request(self.width, h)
+
+    # -- tray / visibility -----------------------------------------------------
+    def _icon_dir(self):
+        d = os.path.join(os.environ.get("XDG_DATA_HOME",
+                         os.path.join(HOME, ".local", "share")),
+                         "icons", "hicolor", "scalable", "apps")
+        if os.path.exists(os.path.join(d, "nekohud.svg")):
+            return d
+        return os.path.dirname(os.path.abspath(__file__))
+
+    def _tray_menu(self):
+        menu = Gtk.Menu()
+        it = Gtk.MenuItem(label=self.t("menu_hide") if self.win.get_visible()
+                          else self.t("menu_show"))
+        it.connect("activate", lambda *_: self.toggle())
+        menu.append(it)
+        self._tray_item = it
+
+        ka = Gtk.CheckMenuItem(label=self.t("menu_keep_above"))
+        ka.set_active(self.always_on_top)
+        ka.connect("toggled", self._on_keep_above_toggled)
+        self._tray_ka = ka
+        menu.append(ka)
+
+        menu.append(Gtk.SeparatorMenuItem())
+        q = Gtk.MenuItem(label=self.t("menu_quit"))
+        q.connect("activate", lambda *_: self.quit())
+        menu.append(q)
+        menu.show_all()
+        return menu
+
+    def _init_tray(self):
+        if self.demo or not self.cfg.get("tray", True):
+            return
+        try:
+            import gi
+            try:
+                gi.require_version("AyatanaAppIndicator3", "0.1")
+                from gi.repository import AyatanaAppIndicator3 as AppInd
+            except Exception:
+                gi.require_version("AppIndicator3", "0.1")
+                from gi.repository import AppIndicator3 as AppInd
+            ind = AppInd.Indicator.new(APP_ID, "nekohud",
+                                       AppInd.IndicatorCategory.APPLICATION_STATUS)
+            ind.set_icon_theme_path(self._icon_dir())
+            ind.set_status(AppInd.IndicatorStatus.ACTIVE)
+            ind.set_title(APP_NAME)
+            self._tray_menu_obj = self._tray_menu()
+            ind.set_menu(self._tray_menu_obj)
+            self.tray = ind
+            dprint("tray: appindicator")
+        except Exception as exc:
+            dprint("tray: appindicator недоступен:", exc)
+            try:
+                icon = os.path.join(self._icon_dir(), "nekohud.svg")
+                st = (Gtk.StatusIcon.new_from_file(icon) if os.path.exists(icon)
+                      else Gtk.StatusIcon.new_from_icon_name("applications-system"))
+                st.set_tooltip_text(APP_NAME)
+                st.connect("activate", lambda *_: self.toggle())
+                st.connect("popup-menu", self._tray_popup)
+                st.set_visible(True)
+                self.tray = st
+                self._tray_menu_obj = self._tray_menu()
+                dprint("tray: Gtk.StatusIcon")
+            except Exception:
+                traceback.print_exc()
+                self.tray = None
+
+    def _tray_popup(self, icon, button, when):
+        menu = self._tray_menu_obj
+        if menu is not None:
+            try:
+                menu.popup_at_pointer(None)
+            except Exception:
+                menu.popup(None, None, None, None, button, when)
+
+    def _on_keep_above_toggled(self, w):
+        if getattr(self, "_ka_sync", False):
+            return
+        self.set_keep_above(w.get_active())
+
+    def _sync_tray(self):
+        it = self._tray_item
+        if it is not None:
+            try:
+                it.set_label(self.t("menu_hide") if self.win.get_visible()
+                             else self.t("menu_show"))
+            except Exception:
+                pass
+
+    def _hide_to_tray(self):
+        self.win.hide()
+        self._sync_tray()
+
+    def _show_window(self):
+        self.win.show_all()
+        self.win.present()
+        self._sync_tray()
+
+    def set_keep_above(self, on):
+        self.always_on_top = bool(on)
+        self.cfg["always_on_top"] = self.always_on_top
+        self.win.set_keep_above(self.always_on_top)
+        ka = getattr(self, "_tray_ka", None)
+        if ka is not None and ka.get_active() != self.always_on_top:
+            self._ka_sync = True
+            try:
+                ka.set_active(self.always_on_top)
+            finally:
+                self._ka_sync = False
+        save_config(self.cfg)
 
     # -- placement ------------------------------------------------------------
     def _place(self):
@@ -1609,6 +1734,11 @@ class Hud:
 
         item(self.t("menu_refresh"), lambda: self.refresh())
         item(self.t("menu_hide") if visible else self.t("menu_show"), self.toggle)
+        m.append(Gtk.SeparatorMenuItem())
+        ka = Gtk.CheckMenuItem(label=self.t("menu_keep_above"))
+        ka.set_active(self.always_on_top)
+        ka.connect("toggled", lambda w: self.set_keep_above(w.get_active()))
+        m.append(ka)
         m.append(Gtk.SeparatorMenuItem())
         if self.cfg.get("compact"):
             item(self.t("menu_full"), lambda: self.set_compact(False))
@@ -1693,7 +1823,7 @@ class Hud:
 
     def on_key(self, _w, ev):
         if ev.keyval == Gdk.KEY_Escape:
-            self.win.hide()
+            self._hide_to_tray()
             return True
         if ev.keyval in (Gdk.KEY_q, Gdk.KEY_Q) and (ev.state & Gdk.ModifierType.CONTROL_MASK):
             self.quit()
@@ -1701,15 +1831,14 @@ class Hud:
         return False
 
     def on_delete(self, *_a):
-        self.win.hide()
+        self._hide_to_tray()
         return True
 
     def toggle(self):
         if self.win.get_visible():
-            self.win.hide()
+            self._hide_to_tray()
         else:
-            self.win.show_all()
-            self.win.present()
+            self._show_window()
         return True
 
     def set_compact(self, on):
@@ -1779,6 +1908,16 @@ class Hud:
             pass
         self.plugins.teardown()
         save_config(self.cfg)
+        if getattr(self, "tray", None) is not None:
+            try:
+                if hasattr(self.tray, "set_status"):
+                    import gi
+                    gi.require_version("AyatanaAppIndicator3", "0.1")
+                    from gi.repository import AyatanaAppIndicator3 as AppInd
+                    self.tray.set_status(AppInd.IndicatorStatus.PASSIVE)
+            except Exception:
+                pass
+            self.tray = None
         self.app.quit()
 
     # -- layout/draw ----------------------------------------------------------
@@ -2208,6 +2347,7 @@ class App:
             self.hud.apply_size()
         self.hud.win.resize(self.hud.width, self.hud.measure_height())
         self.hud.win.show_all()
+        self.hud._sync_tray()
         GLib.timeout_add(250, self._fix_height)
         if screenshot:
             GLib.timeout_add(900, self._capture)
