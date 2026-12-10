@@ -34,6 +34,15 @@ class TestPackages(unittest.TestCase):
         self.assertTrue(all(pk.get("model") for pk in self.cpu["packages"])
                         or not self.cpu.get("models"))
 
+    def test_core_temp_color_scale(self):
+        import colorsys
+        def hue(t, lo, hi):
+            r, g, b = nh.core_temp_color(t, lo, hi)
+            return colorsys.rgb_to_hsv(r, g, b)[0] * 360
+        self.assertTrue(100 < hue(40, 20, 60) < 140)     # середина 20..60 — зелёный
+        self.assertTrue(160 < hue(40, 30, 70) < 200)     # при сдвиге шкалы — циан
+        self.assertLess(hue(70, 30, 70), 10)             # hi = красный
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

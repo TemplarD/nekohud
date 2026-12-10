@@ -20,6 +20,12 @@ class TestRates(unittest.TestCase):
         self.assertEqual(nh.human_rate(12.4), "12M")
         self.assertEqual(nh.human_rate(2048), "2.0G")
 
+    def test_parse_mem_units(self):
+        self.assertEqual(nh._parse_mem("drm-total-vram:\t1032 KiB"), 1032)
+        self.assertEqual(nh._parse_mem("drm-resident-gtt:\t2 MiB"), 2 * 1024)
+        self.assertEqual(nh._parse_mem("drm-total-vram:\t1 GiB"), 1024 * 1024)
+        self.assertEqual(nh._parse_mem("drm-engine-gfx:\t189026984 ns"), 184596)
+
     def test_human_bytes(self):
         self.assertEqual(nh.human_bytes(0), "0 B")
         self.assertIn("GiB", nh.human_bytes(3 * 1024 ** 3))

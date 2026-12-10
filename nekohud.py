@@ -33,7 +33,7 @@ from collections import deque
 
 APP_ID = "io.github.templard.NekoHud"
 APP_NAME = "NEKOHUD"
-VERSION = "1.4.1"
+VERSION = "1.5.0"
 
 HOME = os.path.expanduser("~")
 CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "nekohud")
@@ -54,6 +54,9 @@ DEFAULTS = {
     "tray": True,
     "disks_expanded": False,
     "cpu_expanded": {},      # {"0": true, "1": false} — раскрытые сокеты
+    "gpu_clients_expanded": {},   # {"0000:81:00.0": true} — раскрытые клиенты GPU
+    "cpu_temp_min": 20,      # °C: синий на шкале цвета ядер
+    "cpu_temp_max": 60,      # °C: красный
     "plugins": {},           # {"fan_control": {"enabled": true, ...}}
     "modules": {
         "cpu": True,
@@ -103,6 +106,12 @@ STRINGS = {
         "menu_keep_above": "Поверх всех окон",
         "menu_disks_show": "Диски: развернуть",
         "menu_disks_hide": "Диски: свернуть",
+        "menu_cpu_colors": "Цвета ядер…",
+        "cpu_tmin": "Синий при, °C",
+        "cpu_tmax": "Красный при, °C",
+        "apply": "Применить",
+        "cancel": "Отмена",
+        "bad_temp_range": "Максимум должен быть больше минимума",
         "menu_compact": "Компактный режим",
         "menu_full": "Полный режим",
         "menu_opacity": "Прозрачность",
@@ -151,6 +160,12 @@ STRINGS = {
         "menu_keep_above": "Always on top",
         "menu_disks_show": "Disks: expand",
         "menu_disks_hide": "Disks: collapse",
+        "menu_cpu_colors": "Core colors…",
+        "cpu_tmin": "Blue at, °C",
+        "cpu_tmax": "Red at, °C",
+        "apply": "Apply",
+        "cancel": "Cancel",
+        "bad_temp_range": "Maximum must be greater than minimum",
         "menu_compact": "Compact mode",
         "menu_full": "Full mode",
         "menu_opacity": "Opacity",
@@ -388,7 +403,7 @@ class Gpu:
                     chunks.append(buf)
                 if len(chunks) >= 4:
                     device = chunks[3] or chunks[2]
-                    # "Fiji [Radeon R9 FURY / NANO Series]" -> последняя скобка
+                    # "Vendor [Series Name]" -> содержимое последней скобки
                     if "[" in device and device.rstrip().endswith("]"):
                         inner = device[device.rfind("[") + 1:].rstrip("]").strip()
                         if inner:
@@ -728,6 +743,113 @@ def sample_disks():
             temp = smart[name]
         out.append(dict(d, temp=temp, busy=busy, read_mbs=rmb, write_mbs=wmb))
     return out
+
+
+_CLIENT_DETAILS = {}
+
+
+def _parse_kib(line):
+    try:
+        return int(float(line.split(":", 1)[1].strip().split()[0]))
+    except (IndexError, ValueError):
+        return 0
+
+
+def _parse_mem(line):
+    """'drm-total-vram: 1032 KiB' / '2 MiB' -> КиБ."""
+    parts = line.split(":", 1)[1].strip().split()
+    if not parts:
+        return 0
+    try:
+        val = float(parts[0])
+    except ValueError:
+        return 0
+    unit = parts[1].lower() if len(parts) > 1 else "b"
+    if unit.startswith("k"):
+        return int(val)
+    if unit.startswith("m"):
+        return int(val * 1024)
+    if unit.startswith("g"):
+        return int(val * 1024 * 1024)
+    return int(val / 1024)
+
+
+def gpu_client_details(g):
+    """Детали клиентов для раскрытого списка: VRAM и загрузка движка по fdinfo."""
+    key = getattr(g, "pci_addr", None) or getattr(g, "card", "?")
+    now = time.time()
+    cached = _CLIENT_DETAILS.get(key)
+    if cached and (now - cached[0]) < 1.0:
+        return cached[1]
+    if getattr(g, "demo_details", None) is not None:
+        _CLIENT_DETAILS[key] = (now, g.demo_details)
+        return g.demo_details
+    node = getattr(g, "render_node", None)
+    card_node = getattr(g, "card_node", None)
+    pids = {}
+    for pid, comm, _n in (list(getattr(g, "clients", []) or []) +
+                          list(getattr(g, "card_clients", []) or [])):
+        pids.setdefault(pid, comm)
+    total = ((getattr(g, "last_sample", {}) or {}).get("vram_total") or 0)
+    rows = []
+    for pid, comm in sorted(pids.items()):
+        eng = 0
+        vram_res = vram_tot = gtt_res = gtt_tot = 0
+        have_eng = False
+        try:
+            fds = os.listdir("/proc/%d/fd" % pid)
+        except OSError:
+            fds = []
+        for fd in fds:
+            fp = "/proc/%d/fd/%s" % (pid, fd)
+            try:
+                tgt = os.readlink(fp)
+            except OSError:
+                continue
+            if tgt not in (node, card_node):
+                continue
+            try:
+                with open("/proc/%d/fdinfo/%s" % (pid, fd), "r",
+                          encoding="utf-8", errors="replace") as fh:
+                    info = fh.read()
+            except OSError:
+                info = ""
+            for line in info.splitlines():
+                if line.startswith("drm-resident-vram:"):
+                    vram_res += _parse_mem(line)
+                elif line.startswith("drm-total-vram:"):
+                    vram_tot += _parse_mem(line)
+                elif line.startswith("drm-memory-vram:"):      # старый формат
+                    vram_tot += _parse_mem(line)
+                elif line.startswith("drm-resident-gtt:"):
+                    gtt_res += _parse_mem(line)
+                elif line.startswith("drm-total-gtt:"):
+                    gtt_tot += _parse_mem(line)
+                elif line.startswith("drm-memory-gtt:"):
+                    gtt_tot += _parse_mem(line)
+                elif line.startswith("drm-engine-"):
+                    eng += _parse_kib(line)
+                    have_eng = True
+        vram = vram_res or vram_tot
+        gtt = gtt_res or gtt_tot
+        prev = _CLIENT_DETAILS.get(("engine", node, pid))
+        epct = None
+        if have_eng:
+            if prev:
+                dt = now - prev[0]
+                if dt > 0:
+                    epct = min(100.0, 100.0 * max(0, eng - prev[1]) / (dt * 1e9))
+            _CLIENT_DETAILS[("engine", node, pid)] = (now, eng)
+        rows.append({
+            "pid": pid,
+            "comm": comm,
+            "vram_kib": vram,
+            "gtt_kib": gtt,
+            "vram_pct": (100.0 * vram * 1024 / total) if total else None,
+            "engine_pct": epct,
+        })
+    _CLIENT_DETAILS[key] = (now, rows)
+    return rows
 
 
 class RenderInfo:
@@ -1145,12 +1267,20 @@ class DemoGpu:
     def __init__(self, name, driver, accent, outputs, sample, history, clients):
         self.card = "cardX"
         self.pci_addr = "0000:00:00.0"
+        self.card_node = None
+        self.render_node = None
+        self.card_clients = []
         self.driver = driver
         self.name = name
         self.outputs = outputs
         self.boot_vga = bool(outputs)
         self.accent = accent
         self.clients = clients
+        self.demo_details = [
+            {"pid": pid, "comm": comm, "vram_kib": 0, "gtt_kib": 0,
+             "vram_pct": 34.0 + i * 18, "engine_pct": 62.0 + i * 9}
+            for i, (pid, comm, _n) in enumerate(clients)
+        ]
         self.history = deque(history, maxlen=180)
         self.last_sample = sample
         self.caps = {"busy": sample.get("busy") is not None}
@@ -1158,9 +1288,9 @@ class DemoGpu:
 
 class DemoRender:
     def __init__(self):
-        self.gl = "llvmpipe (LLVM 21.1.8, 256 bits)"
+        self.gl = "llvmpipe (LLVM, 256 bits)"
         self.gl_soft = True
-        self.vk = ["AMD Radeon R9 FURY Series (RADV FIJI)", "llvmpipe"]
+        self.vk = ["Sample GPU A (RADV)", "llvmpipe"]
 
     def refresh(self, *a, **kw):
         return None
@@ -1178,46 +1308,46 @@ class DemoSnapshot:
                           82, 84, 27, 29, 33, 36, 43, 47],
             "freq": 3120.0,
             "temps": {0: 47.0, 1: 49.0},
-            "model": "Intel(R) Xeon(R) CPU E5-2666 v3 @ 2.90GHz",
-            "models": {0: "Intel(R) Xeon(R) CPU E5-2666 v3 @ 2.90GHz",
-                       1: "Intel(R) Xeon(R) CPU E5-2666 v3 @ 2.90GHz"},
+            "model": "Example CPU @ 3.20GHz",
+            "models": {0: "Example CPU @ 3.20GHz",
+                       1: "Example CPU @ 3.20GHz"},
             "packages": [
                 {"id": 0, "load": 41.0, "temp": 47.0, "cores": 20, "phys_cores": 10,
                  "threads": list(range(0, 20)), "freq": 3180.0,
-                 "model": "Intel(R) Xeon(R) CPU E5-2666 v3 @ 2.90GHz"},
+                 "model": "Example CPU @ 3.20GHz"},
                 {"id": 1, "load": 33.0, "temp": 49.0, "cores": 20, "phys_cores": 10,
                  "threads": list(range(20, 40)), "freq": 3040.0,
-                 "model": "Intel(R) Xeon(R) CPU E5-2666 v3 @ 2.90GHz"},
+                 "model": "Example CPU @ 3.20GHz"},
             ],
             "ram_used": 36 * 1024 ** 3,
             "ram_total": 126 * 1024 ** 3,
             "ram_pct": 28.6,
         }
         self.disks = [
-            {"name": "nvme0n1", "model": "WALRAM 512G", "size": 512 * 1024 ** 3,
+            {"name": "nvme0n1", "model": "Sample NVMe 512G", "size": 512 * 1024 ** 3,
              "rota": False, "tran": "nvme", "temp": 47.0, "busy": 3.0,
              "read_mbs": 12.4, "write_mbs": 0.6},
-            {"name": "sda", "model": "Samsung SSD 860 EVO 500GB", "size": 466 * 1024 ** 3,
+            {"name": "sda", "model": "Sample SSD 500G", "size": 466 * 1024 ** 3,
              "rota": False, "tran": "sata", "temp": 38.0, "busy": 0.0,
              "read_mbs": 0.0, "write_mbs": 0.0},
-            {"name": "sdb", "model": "WDC WDS480G2G0A-00JH30", "size": 447 * 1024 ** 3,
+            {"name": "sdb", "model": "Sample SSD 480G", "size": 447 * 1024 ** 3,
              "rota": False, "tran": "sata", "temp": 41.0, "busy": 12.0,
              "read_mbs": 1.8, "write_mbs": 22.0},
-            {"name": "sdc", "model": "ProductCode", "vendor": "VendorCo",
+            {"name": "sdc", "model": "Flash Drive", "vendor": "",
              "size": 15 * 1024 ** 3, "rota": True, "rm": True, "tran": "usb",
              "temp": None, "busy": 0.0, "read_mbs": 0.0, "write_mbs": 0.0},
         ]
         self.render = DemoRender()
         self.gpus = [
-            DemoGpu("Radeon R9 FURY X", "amdgpu", (0.95, 0.36, 0.30), [],
+            DemoGpu("Sample GPU A", "amdgpu", (0.95, 0.36, 0.30), [],
                     {"busy": 87, "temp": 71.0, "fan_rpm": 2740, "fan_max": 4200,
                      "fan_pwm": 78.0, "power": 168.0, "power_cap": 275.0,
                      "sclk": 1050000000, "mclk": 500000000, "vdd": 1.21,
                      "vram_used": int(3.4 * 1024 ** 3), "vram_total": 4 * 1024 ** 3,
                      "gtt_used": 0, "gtt_total": 0},
                     [20, 35, 60, 88, 72, 91, 85, 64, 92, 78],
-                    [(1000, "llama-server", 1), (1001, "lm-studio", 1)]),
-            DemoGpu("GeForce 7600 GS", "nouveau", (0.52, 0.78, 0.10), ["DVI-I-1", "VGA-1"],
+                    [(1000, "game-engine", 1), (1001, "video-editor", 1)]),
+            DemoGpu("Sample GPU B", "nouveau", (0.52, 0.78, 0.10), ["DVI-I-1", "VGA-1"],
                     {"busy": None, "temp": 52.0, "fan_rpm": None, "fan_max": None,
                      "fan_pwm": 34.0, "power": None, "power_cap": None,
                      "sclk": None, "mclk": None, "vdd": None,
@@ -1225,6 +1355,8 @@ class DemoSnapshot:
                      "gtt_used": None, "gtt_total": None},
                     [], []),
         ]
+        self.gpus[0].pci_addr = "0000:01:00.0"
+        self.gpus[1].pci_addr = "0000:02:00.0"
 
     def presenting_gpus(self):
         return [g for g in self.gpus if g.outputs]
@@ -1690,30 +1822,34 @@ def core_color(fr):
     return (0.32 + 0.68 * t, 0.86 - 0.14 * t, 0.98 - 0.72 * t)
 
 
-def core_temp_color(t):
+def core_temp_color(t, lo=20.0, hi=60.0):
     """Температура ядра -> цвет квадратика.
 
-    20 °C — синий, 60 °C — красный, выше уходит в фиолетовый и розовый,
-    ниже 20 °C — в голубой и белый. Заполнение по-прежнему = загрузка.
+    lo — «синий» (по умолчанию 20 °C), hi — «красный» (60 °C); ниже lo уходит
+    в голубой и белый, выше hi — в фиолетовый и розовый. Границы настраиваются.
     """
     import colorsys
     if t is None:
         return Palette.dim
-    if t < 20.0:
-        k = max(0.0, min(1.0, (20.0 - t) / 15.0))      # 5 °C и ниже — почти белый
-        h = (240.0 - 45.0 * k) / 360.0                  # 240 синий -> 195 голубой
+    lo = float(lo)
+    hi = float(hi)
+    span = max(1.0, hi - lo)
+    tail = 0.375 * span                      # 15 °C при 20..60
+    if t < lo:
+        k = max(0.0, min(1.0, (lo - t) / tail))
+        h = (240.0 - 45.0 * k) / 360.0       # 240 синий -> 195 голубой
         s = 1.0 - 0.88 * k
         v = 1.0
-    elif t <= 60.0:
-        h = (240.0 - 240.0 * (t - 20.0) / 40.0) / 360.0  # синий -> циан -> зелёный -> жёлтый -> красный
+    elif t <= hi:
+        h = (240.0 - 240.0 * (t - lo) / span) / 360.0  # синий -> циан -> зелёный -> жёлтый -> красный
         s, v = 0.95, 1.0
-    elif t <= 75.0:
-        h = (360.0 - 60.0 * (t - 60.0) / 15.0) / 360.0   # красный -> малиновый -> фиолетовый
-        s = 0.95 - 0.15 * (t - 60.0) / 15.0
+    elif t <= hi + tail:
+        h = (360.0 - 60.0 * (t - hi) / tail) / 360.0    # красный -> малиновый -> фиолетовый
+        s = 0.95 - 0.15 * (t - hi) / tail
         v = 1.0
     else:
-        h, v = 300.0 / 360.0, 1.0                        # фиолетовый, дальше выцветает в розовый
-        s = max(0.45, 0.80 - 0.35 * (t - 75.0) / 15.0)
+        h, v = 300.0 / 360.0, 1.0                       # фиолетовый -> розовый
+        s = max(0.45, 0.80 - 0.35 * (t - hi - tail) / tail)
     return colorsys.hsv_to_rgb(h % 1.0, s, v)
 
 
@@ -1761,6 +1897,8 @@ class Hud:
         self._tray_menu_obj = None
         self._disk_hit = None
         self._cpu_hits = []
+        self._client_hits = []
+        self._colors_win = None
 
         fonts = {
             "family": "DejaVu Sans",
@@ -1948,6 +2086,72 @@ class Hud:
         self.apply_size()
         self.win.queue_draw()
 
+    def set_gpu_clients_expanded(self, key, on):
+        d = dict(self.cfg.get("gpu_clients_expanded") or {})
+        d[str(key)] = bool(on)
+        self.cfg["gpu_clients_expanded"] = d
+        save_config(self.cfg)
+        self.apply_size()
+        self.win.queue_draw()
+
+    def open_cpu_colors(self):
+        import gi
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gtk
+        if self._colors_win is not None:
+            self._colors_win.present()
+            return
+        win = Gtk.Window(title=self.t("menu_cpu_colors"))
+        win.set_default_size(320, 170)
+        win.set_keep_above(True)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_border_width(12)
+        win.add(box)
+        grid = Gtk.Grid(column_spacing=10, row_spacing=8)
+        box.pack_start(grid, False, False, 0)
+
+        lo = Gtk.SpinButton.new_with_range(0, 80, 1)
+        lo.set_value(float(self.cfg.get("cpu_temp_min", 20)))
+        hi = Gtk.SpinButton.new_with_range(30, 110, 1)
+        hi.set_value(float(self.cfg.get("cpu_temp_max", 60)))
+        l1 = Gtk.Label(label=self.t("cpu_tmin"))
+        l1.set_xalign(0.0)
+        l2 = Gtk.Label(label=self.t("cpu_tmax"))
+        l2.set_xalign(0.0)
+        grid.attach(l1, 0, 0, 1, 1)
+        grid.attach(lo, 1, 0, 1, 1)
+        grid.attach(l2, 0, 1, 1, 1)
+        grid.attach(hi, 1, 1, 1, 1)
+
+        status = Gtk.Label()
+        status.set_xalign(0.0)
+        status.set_line_wrap(True)
+        box.pack_start(status, False, False, 0)
+        btns = Gtk.Box(spacing=8)
+        applyb = Gtk.Button(label=self.t("apply"))
+        cancel = Gtk.Button(label=self.t("cancel"))
+        btns.pack_end(applyb, False, False, 0)
+        btns.pack_end(cancel, False, False, 0)
+        box.pack_start(btns, False, False, 0)
+
+        def do_apply(*_a):
+            a = int(round(lo.get_value()))
+            b = int(round(hi.get_value()))
+            if b <= a + 1:
+                status.set_text(self.t("bad_temp_range"))
+                return
+            self.cfg["cpu_temp_min"] = a
+            self.cfg["cpu_temp_max"] = b
+            save_config(self.cfg)
+            self.win.queue_draw()
+            win.destroy()
+
+        applyb.connect("clicked", do_apply)
+        cancel.connect("clicked", lambda *_: win.destroy())
+        win.connect("destroy", lambda *_: setattr(self, "_colors_win", None))
+        self._colors_win = win
+        win.show_all()
+
     # -- placement ------------------------------------------------------------
     def _place(self):
         pos = self.cfg.get("position")
@@ -2013,6 +2217,7 @@ class Hud:
         item(self.t("menu_disks_hide") if self.cfg.get("disks_expanded")
              else self.t("menu_disks_show"),
              lambda: self.set_disks_expanded(not self.cfg.get("disks_expanded")))
+        item(self.t("menu_cpu_colors"), self.open_cpu_colors)
         m.append(Gtk.SeparatorMenuItem())
         if self.cfg.get("compact"):
             item(self.t("menu_full"), lambda: self.set_compact(False))
@@ -2071,6 +2276,12 @@ class Hud:
                 if x0 <= ev.x <= x0 + w0 and y0 <= ev.y <= y0 + h0:
                     cur = bool((self.cfg.get("cpu_expanded") or {}).get(str(pkg_id)))
                     self.set_cpu_expanded(pkg_id, not cur)
+                    return True
+            for key, rect in self._client_hits:
+                x0, y0, w0, h0 = rect
+                if x0 <= ev.x <= x0 + w0 and y0 <= ev.y <= y0 + h0:
+                    cur = bool((self.cfg.get("gpu_clients_expanded") or {}).get(key))
+                    self.set_gpu_clients_expanded(key, not cur)
                     return True
             hit = self._disk_hit
             if hit:
@@ -2298,6 +2509,7 @@ class Hud:
 
         # ── GPU ──────────────────────────────────────────────────────────────
         if mods.get("gpus", True):
+            self._client_hits = []
             for g in snap.gpus:
                 self.draw_gpu(c, g, m, inner_w, mods)
         else:
@@ -2324,6 +2536,13 @@ class Hud:
         S = self.scale
         snap = self.snapshot
         cpu = snap.cpu
+        try:
+            c_lo = float(self.cfg.get("cpu_temp_min", 20))
+            c_hi = float(self.cfg.get("cpu_temp_max", 60))
+        except (TypeError, ValueError):
+            c_lo, c_hi = 20.0, 60.0
+        if c_hi <= c_lo + 1:
+            c_hi = c_lo + 1
         pct = cpu["total"]
         temps = [v for v in cpu["temps"].values() if v]
         tmax = max(temps) if temps else None
@@ -2381,7 +2600,7 @@ class Hud:
                 c.cr.fill()
                 fh = max(1.6 * S, h * fr)      # даже у спящего потока виден цветной «пятак»
                 tv = ct[i] if i < len(ct) else None
-                col = core_temp_color(tv) if tv is not None else core_color(fr)
+                col = core_temp_color(tv, c_lo, c_hi) if tv is not None else core_color(fr)
                 c.cr.set_source_rgba(col[0], col[1], col[2], 0.45 + 0.55 * fr)
                 c._rrect(x, c.y + h - fh, bw, fh, min(2 * S, bw / 2))
                 c.cr.fill()
@@ -2441,7 +2660,7 @@ class Hud:
                             c.cr.fill()
                             fh = max(1.6 * S, h * fr)
                             tv = ct[i] if i < len(ct) else None
-                            col = core_temp_color(tv) if tv is not None else core_color(fr)
+                            col = core_temp_color(tv, c_lo, c_hi) if tv is not None else core_color(fr)
                             c.cr.set_source_rgba(col[0], col[1], col[2], 0.45 + 0.55 * fr)
                             c._rrect(x, c.y + h - fh, bw, fh, min(2 * S, bw / 2))
                             c.cr.fill()
@@ -2568,19 +2787,47 @@ class Hud:
                    align="right", mono=True, width=inner_w * 0.5, ellipsize=True)
         c.y = y + (self.ROW - 3) * S
 
-        # выходы + клиенты
+        # выходы
         y = c.y
         if g.outputs:
             outs = "%s: %s" % (self.t("outputs"), " + ".join(g.outputs))
             c.text(m, y, outs, size=self.SIZE_SMALL - 0.6, color=Palette.dim)
         else:
             c.text(m, y, self.t("no_outputs"), size=self.SIZE_SMALL - 0.6, color=Palette.faint)
+        c.y = y + (self.ROW - 4) * S
+
+        # клиенты: раскрываемый список с VRAM и загрузкой движка
         if mods.get("clients", True) and g.clients:
-            names = sorted({comm for _pid, comm, _n in g.clients})
-            txt = "%s: %s" % (self.t("clients"), ", ".join(names))
-            c.text(c.w - m, y, txt, size=self.SIZE_SMALL - 0.6, color=Palette.dim,
-                   align="right", width=inner_w * 0.55, ellipsize=True)
-        c.y = y + (self.ROW - 4) * S + self.GAP * 0.6 * S
+            key = g.pci_addr
+            expanded = bool((self.cfg.get("gpu_clients_expanded") or {}).get(key))
+            y = c.y
+            arrow = "▾" if expanded else "▸"
+            c.text(m, y, arrow, size=self.SIZE_SMALL - 0.8, color=accent, weight=700)
+            all_clients = (list(g.clients or []) + list(getattr(g, "card_clients", []) or []))
+            n_clients = len({(pid, comm) for pid, comm, _n in all_clients})
+            label = "%s (%d)" % (self.t("clients"), n_clients)
+            lw = c.text(m + 10 * S, y, label, size=self.SIZE_SMALL - 0.6, color=Palette.dim)
+            self._client_hits.append((key, (m - 2 * S, y - 1 * S, lw + 12 * S,
+                                            (self.ROW - 4) * S)))
+            c.y = y + (self.ROW - 5) * S
+            if expanded:
+                for row in gpu_client_details(g):
+                    yy = c.y
+                    c.text(m + 10 * S, yy, "%s  %d" % (row["comm"], row["pid"]),
+                           size=self.SIZE_SMALL - 1.0, color=Palette.text,
+                           width=inner_w * 0.5, ellipsize=True)
+                    bits = []
+                    if row.get("vram_pct") is not None:
+                        bits.append("VRAM %.0f%%" % row["vram_pct"])
+                    elif row.get("vram_kib"):
+                        bits.append("VRAM %s" % human_bytes(row["vram_kib"] * 1024))
+                    if row.get("engine_pct") is not None:
+                        bits.append("GPU %.0f%%" % row["engine_pct"])
+                    c.text(c.w - m, yy, " · ".join(bits) if bits else "—",
+                           size=self.SIZE_SMALL - 1.0, color=Palette.faint,
+                           align="right", mono=True, width=inner_w * 0.45, ellipsize=True)
+                    c.y = yy + (self.ROW - 6) * S
+        c.y += self.GAP * 0.6 * S
 
     def draw_disks(self, c, m, inner_w):
         """Раскрываемый блок дисков: заголовок всегда, список — по клику."""
