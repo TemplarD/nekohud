@@ -33,7 +33,7 @@ from collections import deque
 
 APP_ID = "io.github.templard.NekoHud"
 APP_NAME = "NEKOHUD"
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 
 HOME = os.path.expanduser("~")
 CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "nekohud")
@@ -2395,7 +2395,7 @@ class Hud:
                 y = c.y
                 expanded = bool((self.cfg.get("cpu_expanded") or {}).get(str(pk["id"])))
                 arrow = "▾" if expanded else "▸"
-                c.text(m, y, arrow, size=self.SIZE_SMALL, color=(0.72, 0.62, 0.95), weight=700)
+                c.text(m, y, arrow, size=self.SIZE_SMALL, color=Palette.cpu, weight=700)
                 c.text(m + 10 * S, y, "CPU%d" % pk["id"], size=self.SIZE_SMALL,
                        color=Palette.cpu, weight=600)
                 bx = m + 46 * S
@@ -2414,15 +2414,16 @@ class Hud:
 
                 if expanded:
                     model = pk.get("model") or cpu.get("model") or ""
-                    desc = model
-                    if pk.get("phys_cores"):
-                        desc = "%s · %d %s / %d %s" % (model, pk["phys_cores"],
-                                                       self.t("cores"), pk["cores"],
-                                                       self.t("threads"))
-                    if desc:
-                        c.text(m + 10 * S, c.y, desc, size=self.SIZE_SMALL - 1.0,
-                               color=Palette.faint, width=inner_w - 10 * S, ellipsize=True)
+                    if model:
+                        c.text(m + 10 * S, c.y, model, size=self.SIZE_SMALL - 0.9,
+                               color=Palette.dim, width=inner_w - 10 * S, ellipsize=True)
                         c.y += (self.ROW - 6) * S
+                    if pk.get("phys_cores"):
+                        info = "%d %s / %d %s" % (pk["phys_cores"], self.t("cores"),
+                                                  pk["cores"], self.t("threads"))
+                        c.text(m + 10 * S, c.y, info, size=self.SIZE_SMALL - 1.2,
+                               color=Palette.faint, width=inner_w - 10 * S, ellipsize=True)
+                        c.y += (self.ROW - 7) * S
                     idxs = pk.get("threads") or []
                     if idxs:
                         n = len(idxs)
