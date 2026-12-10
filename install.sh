@@ -18,15 +18,17 @@ usage() {
   --desktop-icon    положить ярлык запуска на рабочий стол
   --autostart       добавить автозапуск при входе в сессию
   --fan-udev        разрешить группе video запись pwmN (управление кулерами, нужен sudo)
+  --drivetemp       грузить модуль drivetemp при старте — температуры SATA-дисков (нужен sudo)
   --uninstall       удалить установленное (конфиг остаётся)
 
-Флаги можно комбинировать: $(basename "$0") --desktop-icon --autostart --fan-udev
+Флаги можно комбинировать: $(basename "$0") --desktop-icon --autostart --fan-udev --drivetemp
 EOF
 }
 
 WANT_ICON=0
 WANT_AUTOSTART=0
 WANT_FAN_UDEV=0
+WANT_DRIVETEMP=0
 UNINSTALL=0
 for arg in "$@"; do
     case "$arg" in
@@ -34,6 +36,7 @@ for arg in "$@"; do
         --desktop-icon) WANT_ICON=1 ;;
         --autostart) WANT_AUTOSTART=1 ;;
         --fan-udev) WANT_FAN_UDEV=1 ;;
+        --drivetemp) WANT_DRIVETEMP=1 ;;
         --uninstall) UNINSTALL=1 ;;
         *) usage >&2; exit 2 ;;
     esac
@@ -94,6 +97,15 @@ RULEEOF
     sudo udevadm control --reload-rules
     sudo udevadm trigger --subsystem-match=hwmon --action=change
     echo "udev-правило: $RULE (группа video может писать pwmN)"
+fi
+
+if [ "$WANT_DRIVETEMP" = 1 ]; then
+    if sudo modprobe drivetemp 2>/dev/null; then
+        echo drivetemp | sudo tee /etc/modules-load.d/nekohud-drivetemp.conf >/dev/null
+        echo "drivetemp: загружен, SATA-диски покажут температуру (и при следующей загрузке)"
+    else
+        echo "drivetemp: не удалось загрузить (нет модуля или диск не поддерживает SMART)" >&2
+    fi
 fi
 
 echo "Готово: $BIN_DIR/nekohud"

@@ -28,11 +28,12 @@ import subprocess
 import traceback
 import threading
 import importlib.util
+import fcntl
 from collections import deque
 
 APP_ID = "io.github.templard.NekoHud"
 APP_NAME = "NEKOHUD"
-VERSION = "1.2.2"
+VERSION = "1.3.0"
 
 HOME = os.path.expanduser("~")
 CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "nekohud")
@@ -51,11 +52,13 @@ DEFAULTS = {
     "position": None,        # [x, y]
     "always_on_top": True,
     "tray": True,
+    "disks_expanded": False,
     "plugins": {},           # {"fan_control": {"enabled": true, ...}}
     "modules": {
         "cpu": True,
         "ram": True,
         "gpus": True,
+        "disks": True,
         "clients": True,
         "footer": True,
         "sparkline": True,
@@ -76,6 +79,8 @@ STRINGS = {
         "cpu": "CPU",
         "ram": "RAM",
         "gpu": "GPU",
+        "disks": "ДИСКИ",
+        "disk": "диск",
         "temp": "t",
         "fan": "вент",
         "fan_pwm": "вент. ШИМ",
@@ -95,6 +100,8 @@ STRINGS = {
         "menu_show": "Показать",
         "menu_quit": "Выход",
         "menu_keep_above": "Поверх всех окон",
+        "menu_disks_show": "Диски: развернуть",
+        "menu_disks_hide": "Диски: свернуть",
         "menu_compact": "Компактный режим",
         "menu_full": "Полный режим",
         "menu_opacity": "Прозрачность",
@@ -119,6 +126,8 @@ STRINGS = {
         "cpu": "CPU",
         "ram": "RAM",
         "gpu": "GPU",
+        "disks": "DISKS",
+        "disk": "disk",
         "temp": "t",
         "fan": "fan",
         "fan_pwm": "fan PWM",
@@ -138,6 +147,8 @@ STRINGS = {
         "menu_show": "Show",
         "menu_quit": "Quit",
         "menu_keep_above": "Always on top",
+        "menu_disks_show": "Disks: expand",
+        "menu_disks_hide": "Disks: collapse",
         "menu_compact": "Compact mode",
         "menu_full": "Full mode",
         "menu_opacity": "Opacity",
@@ -236,6 +247,21 @@ def human_hz(hz):
     if hz >= 1e9:
         return "%.2f GHz" % (hz / 1e9)
     return "%d MHz" % (hz / 1e6)
+
+
+def human_rate(mbs):
+    """Мегабайты/с -> компактно: 0, 340K, 12M, 1.2G."""
+    if mbs is None:
+        return "—"
+    if mbs >= 1024:
+        return "%.1fG" % (mbs / 1024.0)
+    if mbs >= 10:
+        return "%.0fM" % mbs
+    if mbs >= 1:
+        return "%.1fM" % mbs
+    if mbs >= 0.05:
+        return "%.0fK" % (mbs * 1024)
+    return "0"
 
 
 # vendor id -> accent colour (R,G,B 0..1) for the section
@@ -506,6 +532,124 @@ def scan_drm_clients(force=False):
         out[node] = sorted(((pid, comm, n) for (pid, comm), n in d.items()))
     _CLIENT_CACHE["map"] = out
     _CLIENT_CACHE["at"] = now
+    return out
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+#  Диски: список, температуры, активность (раскрываемый блок HUD)
+# ──────────────────────────────────────────────────────────────────────────────
+
+_DISK_LIST = {"items": [], "at": 0.0}
+_DISK_TEMPS = {"map": {}, "at": 0.0}
+_DISK_PREV = {}
+_DISK_SKIP = ("loop", "ram", "zram", "sr", "fd", "dm-", "md")
+
+
+def disk_list():
+    """Физические диски (без loop/ram/разделов). Кэш 60 с."""
+    now = time.time()
+    if _DISK_LIST["items"] and (now - _DISK_LIST["at"]) < 60:
+        return _DISK_LIST["items"]
+    items = []
+    try:
+        out = subprocess.run(["lsblk", "-J", "-b", "-d", "-o", "NAME,MODEL,SIZE,ROTA,TYPE,TRAN"],
+                             capture_output=True, text=True, timeout=4).stdout
+        for d in json.loads(out).get("blockdevices", []):
+            name = d.get("name") or ""
+            if d.get("type") != "disk" or name.startswith(_DISK_SKIP):
+                continue
+            try:
+                size = int(d.get("size") or 0)
+            except (TypeError, ValueError):
+                size = 0
+            items.append({
+                "name": name,
+                "model": " ".join(str(d.get("model") or "").split()),
+                "size": size,
+                "rota": str(d.get("rota")) in ("1", "True", "true"),
+                "tran": str(d.get("tran") or "").lower(),
+            })
+    except (OSError, ValueError, subprocess.SubprocessError):
+        items = []
+    if not items:
+        for p in sorted(glob.glob("/sys/block/*")):
+            name = os.path.basename(p)
+            if name.startswith(_DISK_SKIP):
+                continue
+            items.append({
+                "name": name,
+                "model": " ".join((read_text(os.path.join(p, "device", "model")) or "").split()),
+                "size": (read_int(os.path.join(p, "size")) or 0) * 512,
+                "rota": read_int(os.path.join(p, "queue", "rotational")) == 1,
+                "tran": "",
+            })
+    items.sort(key=lambda d: d["name"])
+    _DISK_LIST["items"] = items
+    _DISK_LIST["at"] = now
+    return items
+
+
+def disk_temps():
+    """{имя диска: путь hwmon} — nvme, drivetemp, любой hwmon с temp1."""
+    now = time.time()
+    if _DISK_TEMPS["map"] and (now - _DISK_TEMPS["at"]) < 60:
+        return _DISK_TEMPS["map"]
+    mapping = {}
+    blocks = {}
+    for p in glob.glob("/sys/block/*"):
+        blocks[os.path.basename(p)] = os.path.realpath(os.path.join(p, "device"))
+    for h in glob.glob("/sys/class/hwmon/hwmon*"):
+        if not os.path.exists(os.path.join(h, "temp1_input")):
+            continue
+        dev = os.path.realpath(os.path.join(h, "device"))
+        if not dev or dev == "/" or "/hwmon/" in dev:
+            continue
+        for name, b in blocks.items():
+            if not b:
+                continue
+            if dev == b or dev.startswith(b + "/") or b.startswith(dev + "/"):
+                mapping.setdefault(name, h)
+                break
+    _DISK_TEMPS["map"] = mapping
+    _DISK_TEMPS["at"] = now
+    return mapping
+
+
+def sample_disks():
+    """Список дисков с температурой, занятостью (io_ticks) и R/W МБ/с."""
+    disks = disk_list()
+    temps = disk_temps()
+    now = time.time()
+    stats = {}
+    try:
+        with open("/proc/diskstats", "r", encoding="utf-8") as fh:
+            for line in fh:
+                f = line.split()
+                if len(f) >= 14:
+                    stats[f[2]] = (int(f[5]), int(f[9]), int(f[12]))
+    except (OSError, ValueError):
+        pass
+    out = []
+    for d in disks:
+        name = d["name"]
+        cur = stats.get(name)
+        busy = rmb = wmb = None
+        prev = _DISK_PREV.get(name)
+        if cur is not None and prev is not None:
+            dt = now - prev[3]
+            if dt > 0:
+                busy = min(100.0, max(0.0, 100.0 * (cur[2] - prev[2]) / (dt * 1000.0)))
+                rmb = max(0.0, 512.0 * (cur[0] - prev[0]) / dt / 1e6)
+                wmb = max(0.0, 512.0 * (cur[1] - prev[1]) / dt / 1e6)
+        if cur is not None:
+            _DISK_PREV[name] = (cur[0], cur[1], cur[2], now)
+        hw = temps.get(name)
+        temp = None
+        if hw:
+            v = read_int(os.path.join(hw, "temp1_input"))
+            if v is not None:
+                temp = v / 1000.0
+        out.append(dict(d, temp=temp, busy=busy, read_mbs=rmb, write_mbs=wmb))
     return out
 
 
@@ -963,6 +1107,20 @@ class DemoSnapshot:
             "ram_total": 126 * 1024 ** 3,
             "ram_pct": 28.6,
         }
+        self.disks = [
+            {"name": "nvme0n1", "model": "WALRAM 512G", "size": 512 * 1024 ** 3,
+             "rota": False, "tran": "nvme", "temp": 47.0, "busy": 3.0,
+             "read_mbs": 12.4, "write_mbs": 0.6},
+            {"name": "sda", "model": "Samsung SSD 860 EVO 500GB", "size": 466 * 1024 ** 3,
+             "rota": False, "tran": "sata", "temp": 38.0, "busy": 0.0,
+             "read_mbs": 0.0, "write_mbs": 0.0},
+            {"name": "sdb", "model": "WDC WDS480G2G0A-00JH30", "size": 447 * 1024 ** 3,
+             "rota": False, "tran": "sata", "temp": 41.0, "busy": 12.0,
+             "read_mbs": 1.8, "write_mbs": 22.0},
+            {"name": "sdc", "model": "USB Flash", "size": 15 * 1024 ** 3,
+             "rota": True, "tran": "usb", "temp": None, "busy": 0.0,
+             "read_mbs": 0.0, "write_mbs": 0.0},
+        ]
         self.render = DemoRender()
         self.gpus = [
             DemoGpu("Radeon R9 FURY X", "amdgpu", (0.95, 0.36, 0.30), [],
@@ -997,6 +1155,7 @@ class Snapshot:
     def __init__(self, cpu_delay=None, blocking_render=False, with_clients=True):
         self.cpu = sample_cpu(cpu_delay)
         self.gpus = discover_gpus()
+        self.disks = sample_disks()
         clients = scan_drm_clients() if with_clients else {}
         for g in self.gpus:
             if blocking_render:
@@ -1025,6 +1184,7 @@ class Snapshot:
                 },
             },
             "render": {"gl": self.render.gl, "software": self.render.gl_soft, "vulkan": self.render.vk},
+            "disks": self.disks,
             "gpus": [
                 {
                     "card": g.card,
@@ -1057,6 +1217,15 @@ class Snapshot:
                 lines.append("     CPU%d %5.1f%%%s%s" % (pk["id"], pk["load"], fq, extra))
         lines.append("%-4s %5.1f%%  %s / %s" % (
             t("ram"), cpu["ram_pct"], human_bytes(cpu["ram_used"]), human_bytes(cpu["ram_total"])))
+        if self.disks:
+            parts = []
+            for d in self.disks:
+                bits = [d["name"]]
+                bits.append(("%.0f°C" % d["temp"]) if d.get("temp") is not None else "—")
+                if d.get("busy") is not None:
+                    bits.append("%.0f%%" % d["busy"])
+                parts.append(" ".join(bits))
+            lines.append("%s: %s" % (t("disks"), " | ".join(parts)))
         pres = ", ".join("%s" % a.name for a in self.presenting_gpus()) or "—"
         lines.append("%s: %s | GL: %s%s" % (
             t("screen"), pres, self.render.gl, " (%s)" % t("soft") if self.render.gl_soft else ""))
@@ -1504,6 +1673,7 @@ class Hud:
         self.tray = None
         self._tray_item = None
         self._tray_menu_obj = None
+        self._disk_hit = None
 
         fonts = {
             "family": "DejaVu Sans",
@@ -1677,6 +1847,12 @@ class Hud:
                 self._ka_sync = False
         save_config(self.cfg)
 
+    def set_disks_expanded(self, on):
+        self.cfg["disks_expanded"] = bool(on)
+        save_config(self.cfg)
+        self.apply_size()
+        self.win.queue_draw()
+
     # -- placement ------------------------------------------------------------
     def _place(self):
         pos = self.cfg.get("position")
@@ -1739,6 +1915,9 @@ class Hud:
         ka.set_active(self.always_on_top)
         ka.connect("toggled", lambda w: self.set_keep_above(w.get_active()))
         m.append(ka)
+        item(self.t("menu_disks_hide") if self.cfg.get("disks_expanded")
+             else self.t("menu_disks_show"),
+             lambda: self.set_disks_expanded(not self.cfg.get("disks_expanded")))
         m.append(Gtk.SeparatorMenuItem())
         if self.cfg.get("compact"):
             item(self.t("menu_full"), lambda: self.set_compact(False))
@@ -1792,6 +1971,12 @@ class Hud:
             menu.popup_at_pointer(ev)
             return True
         if ev.button == 1:
+            hit = self._disk_hit
+            if hit:
+                x0, y0, w0, h0 = hit
+                if x0 <= ev.x <= x0 + w0 and y0 <= ev.y <= y0 + h0:
+                    self.set_disks_expanded(not self.cfg.get("disks_expanded"))
+                    return True
             if ev.type == Gdk.EventType._2BUTTON_PRESS:
                 self.set_compact(not self.cfg.get("compact"))
                 return True
@@ -2016,6 +2201,10 @@ class Hud:
                 self.draw_gpu(c, g, m, inner_w, mods)
         else:
             c.y += self.GAP * S
+
+        # ── диски (раскрываемый блок) ────────────────────────────────────────
+        if mods.get("disks", True):
+            self.draw_disks(c, m, inner_w)
 
         # ── блоки плагинов ───────────────────────────────────────────────────
         if self.plugins.items:
@@ -2251,6 +2440,52 @@ class Hud:
                    align="right", width=inner_w * 0.55, ellipsize=True)
         c.y = y + (self.ROW - 4) * S + self.GAP * 0.6 * S
 
+    def draw_disks(self, c, m, inner_w):
+        """Раскрываемый блок дисков: заголовок всегда, список — по клику."""
+        S = self.scale
+        disks = getattr(self.snapshot, "disks", None) or []
+        if not disks:
+            self._disk_hit = None
+            return
+        expanded = bool(self.cfg.get("disks_expanded"))
+        y = c.y
+        arrow = "▾" if expanded else "▸"
+        c.text(m, y, "%s (%d) %s" % (self.t("disks"), len(disks), arrow),
+               size=self.SIZE_SMALL - 1.0, color=(0.72, 0.62, 0.95), weight=700)
+        self._disk_hit = (m, y - 11 * S, inner_w, 15 * S)
+        c.y = y + (self.ROW - 6) * S
+        if not expanded:
+            return
+
+        for d in disks:
+            y = c.y
+            bits = []
+            if d.get("temp") is not None:
+                bits.append(("%.0f°C" % d["temp"], temp_color(d["temp"], 55, 70)))
+            if d.get("busy") is not None:
+                bits.append(("%.0f%%" % d["busy"], Palette.dim))
+            if d.get("read_mbs") is not None:
+                bits.append(("R %s" % human_rate(d["read_mbs"]), Palette.faint))
+            if d.get("write_mbs") is not None:
+                bits.append(("W %s" % human_rate(d["write_mbs"]), Palette.faint))
+            x = c.w - m
+            for text, col in reversed(bits):
+                tw = c.text(x, y, text, size=self.SIZE_SMALL - 0.8, color=col,
+                            align="right", mono=True)
+                x -= tw + 6 * S
+
+            c.text(m, y, "●", size=self.SIZE - 1.0, color=(0.72, 0.62, 0.95))
+            name = d["name"]
+            c.text(m + 11 * S, y, name, size=self.SIZE_SMALL - 0.8, color=Palette.text,
+                   weight=600, mono=True)
+            nw = c.text_size(name, self.SIZE_SMALL - 0.8, 600, True)[0]
+            model_x = m + 11 * S + nw + 6 * S
+            avail = max(18 * S, x - model_x - 2 * S)
+            c.text(model_x, y, d.get("model") or "", size=self.SIZE_SMALL - 0.9,
+                   color=Palette.dim, width=avail, ellipsize=True)
+            c.y = y + (self.ROW - 6) * S
+        c.y += 2 * S
+
     # -- geometry -------------------------------------------------------------
     def measure_height(self):
         c = Canvas(None, self.width, self.scale, self.fonts, draw=False)
@@ -2329,6 +2564,44 @@ class Ipc:
             os.unlink(self.path)
         except OSError:
             pass
+
+
+class InstanceLock:
+    """Один экземпляр HUD: flock рядом с сокетом (сам сокет может пропасть)."""
+
+    def __init__(self, sock_path):
+        self.path = sock_path + ".lock"
+        self.fd = None
+
+    def acquire(self):
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        try:
+            os.ftruncate(fd, 0)
+            os.write(fd, str(os.getpid()).encode())
+        except OSError:
+            pass
+        self.fd = fd
+        return True
+
+    def read_pid(self):
+        try:
+            with open(self.path, "r", encoding="utf-8") as fh:
+                return int(fh.read().strip() or 0) or None
+        except (OSError, ValueError):
+            return None
+
+    def release(self):
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
 
 
 class App:
@@ -2450,10 +2723,28 @@ def main(argv):
     t = T(detect_lang(cfg.get("lang", "auto")))
     ipc = Ipc(ipc_path())
 
-    if screenshot is None and not demo and ipc.ping():
-        return 0                      # уже работает — окно переключено
+    lock = None
+    ui = {"app": None}
+    if screenshot is None and not demo:
+        lock = InstanceLock(ipc_path())
+        if not lock.acquire():
+            if ipc.ping():
+                return 0                  # окно переключено через сокет
+            pid = lock.read_pid()
+            if pid:
+                try:
+                    os.kill(pid, signal.SIGUSR1)   # сокет пропал — будим старый экземпляр
+                except OSError:
+                    pass
+            return 0
+        try:
+            GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGUSR1,
+                                 lambda *_: (ui["app"].hud.toggle() if ui["app"] else None) or True)
+        except (AttributeError, ValueError):
+            pass
 
     app = App(cfg, t, screenshot, demo=demo)
+    ui["app"] = app
 
     if screenshot is None:
         ipc.listen(lambda: app.hud.toggle())
@@ -2467,6 +2758,8 @@ def main(argv):
         Gtk.main()
     finally:
         ipc.close()
+        if lock is not None:
+            lock.release()
     return 0
 
 
