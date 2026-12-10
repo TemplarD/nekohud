@@ -33,7 +33,7 @@ from collections import deque
 
 APP_ID = "io.github.templard.NekoHud"
 APP_NAME = "NEKOHUD"
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 HOME = os.path.expanduser("~")
 CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "nekohud")
@@ -262,6 +262,20 @@ def human_rate(mbs):
     if mbs >= 0.05:
         return "%.0fK" % (mbs * 1024)
     return "0"
+
+
+def human_size_short(n):
+    """Байты -> коротко: 14.6G, 466G, 512M."""
+    if not n:
+        return "—"
+    step = 1024.0
+    for unit in ("B", "K", "M", "G", "T"):
+        if abs(n) < step or unit == "T":
+            if unit in ("G", "T") and n < 100:
+                return "%.1f%s" % (n, unit)
+            return "%.0f%s" % (n, unit)
+        n /= step
+    return "—"
 
 
 # vendor id -> accent colour (R,G,B 0..1) for the section
@@ -552,7 +566,8 @@ def disk_list():
         return _DISK_LIST["items"]
     items = []
     try:
-        out = subprocess.run(["lsblk", "-J", "-b", "-d", "-o", "NAME,MODEL,SIZE,ROTA,TYPE,TRAN"],
+        out = subprocess.run(["lsblk", "-J", "-b", "-d", "-o",
+                              "NAME,MODEL,VENDOR,SIZE,ROTA,RM,TYPE,TRAN"],
                              capture_output=True, text=True, timeout=4).stdout
         for d in json.loads(out).get("blockdevices", []):
             name = d.get("name") or ""
@@ -565,8 +580,10 @@ def disk_list():
             items.append({
                 "name": name,
                 "model": " ".join(str(d.get("model") or "").split()),
+                "vendor": " ".join(str(d.get("vendor") or "").split()),
                 "size": size,
                 "rota": str(d.get("rota")) in ("1", "True", "true"),
+                "rm": str(d.get("rm")) in ("1", "True", "true"),
                 "tran": str(d.get("tran") or "").lower(),
             })
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -579,8 +596,10 @@ def disk_list():
             items.append({
                 "name": name,
                 "model": " ".join((read_text(os.path.join(p, "device", "model")) or "").split()),
+                "vendor": " ".join((read_text(os.path.join(p, "device", "vendor")) or "").split()),
                 "size": (read_int(os.path.join(p, "size")) or 0) * 512,
                 "rota": read_int(os.path.join(p, "queue", "rotational")) == 1,
+                "rm": read_int(os.path.join(p, "removable")) == 1,
                 "tran": "",
             })
     items.sort(key=lambda d: d["name"])
@@ -615,10 +634,63 @@ def disk_temps():
     return mapping
 
 
+_UDISKS = {"drives": {}, "at": 0.0, "vals": {}, "vals_at": 0.0}
+
+
+def udisks_temps():
+    """{устройство: °C} из UDisks2 Drive.Ata.SmartTemperature — SMART без root."""
+    now = time.time()
+    if _UDISKS["vals_at"] and (now - _UDISKS["vals_at"]) < 5.0:
+        return _UDISKS["vals"]
+    try:
+        import gi
+        gi.require_version("Gio", "2.0")
+        from gi.repository import Gio, GLib
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        if not _UDISKS["drives"] or (now - _UDISKS["at"]) > 300:
+            res = bus.call_sync("org.freedesktop.UDisks2", "/org/freedesktop/UDisks2",
+                                "org.freedesktop.DBus.ObjectManager", "GetManagedObjects",
+                                None, None, Gio.DBusCallFlags.NONE, 2000, None)
+            objs = res.unpack()[0]
+            drives = {}
+            for path, ifaces in objs.items():
+                if not path.startswith("/org/freedesktop/UDisks2/block_devices/"):
+                    continue
+                name = path.rsplit("/", 1)[-1]
+                blk = ifaces.get("org.freedesktop.UDisks2.Block") or {}
+                drv = blk.get("Drive")
+                if drv is None:
+                    continue
+                dp = drv.unpack() if hasattr(drv, "unpack") else drv
+                if dp and objs.get(dp, {}).get("org.freedesktop.UDisks2.Drive.Ata") is not None:
+                    drives[name] = dp
+            _UDISKS["drives"] = drives
+            _UDISKS["at"] = now
+        out = {}
+        for name, dp in _UDISKS["drives"].items():
+            try:
+                r = bus.call_sync("org.freedesktop.UDisks2", dp,
+                                  "org.freedesktop.DBus.Properties", "Get",
+                                  GLib.Variant("(ss)", ("org.freedesktop.UDisks2.Drive.Ata",
+                                                        "SmartTemperature")),
+                                  None, Gio.DBusCallFlags.NONE, 800, None)
+                kelvin = float(r.unpack()[0])
+                if kelvin > 0:
+                    out[name] = kelvin - 273.15
+            except Exception:
+                continue
+        _UDISKS["vals"] = out
+        _UDISKS["vals_at"] = now
+        return out
+    except Exception:
+        return {}
+
+
 def sample_disks():
     """Список дисков с температурой, занятостью (io_ticks) и R/W МБ/с."""
     disks = disk_list()
     temps = disk_temps()
+    smart = udisks_temps()
     now = time.time()
     stats = {}
     try:
@@ -649,6 +721,8 @@ def sample_disks():
             v = read_int(os.path.join(hw, "temp1_input"))
             if v is not None:
                 temp = v / 1000.0
+        if temp is None and name in smart:
+            temp = smart[name]
         out.append(dict(d, temp=temp, busy=busy, read_mbs=rmb, write_mbs=wmb))
     return out
 
@@ -1117,9 +1191,9 @@ class DemoSnapshot:
             {"name": "sdb", "model": "WDC WDS480G2G0A-00JH30", "size": 447 * 1024 ** 3,
              "rota": False, "tran": "sata", "temp": 41.0, "busy": 12.0,
              "read_mbs": 1.8, "write_mbs": 22.0},
-            {"name": "sdc", "model": "USB Flash", "size": 15 * 1024 ** 3,
-             "rota": True, "tran": "usb", "temp": None, "busy": 0.0,
-             "read_mbs": 0.0, "write_mbs": 0.0},
+            {"name": "sdc", "model": "ProductCode", "vendor": "VendorCo",
+             "size": 15 * 1024 ** 3, "rota": True, "rm": True, "tran": "usb",
+             "temp": None, "busy": 0.0, "read_mbs": 0.0, "write_mbs": 0.0},
         ]
         self.render = DemoRender()
         self.gpus = [
@@ -2450,9 +2524,12 @@ class Hud:
         expanded = bool(self.cfg.get("disks_expanded"))
         y = c.y
         arrow = "▾" if expanded else "▸"
-        c.text(m, y, "%s (%d) %s" % (self.t("disks"), len(disks), arrow),
-               size=self.SIZE_SMALL - 1.0, color=(0.72, 0.62, 0.95), weight=700)
-        self._disk_hit = (m, y - 11 * S, inner_w, 15 * S)
+        title = "%s (%d) %s" % (self.t("disks"), len(disks), arrow)
+        tsize = self.SIZE_SMALL - 1.0
+        tw, th = c.text_size(title, tsize, 700)
+        c.text(m, y, title, size=tsize, color=(0.72, 0.62, 0.95), weight=700)
+        # кликабельно именно по надписи и стрелке (а не «над текстом»)
+        self._disk_hit = (m - 4 * S, y - 2 * S, tw + 10 * S, max(th + 6 * S, 14 * S))
         c.y = y + (self.ROW - 6) * S
         if not expanded:
             return
@@ -2481,7 +2558,13 @@ class Hud:
             nw = c.text_size(name, self.SIZE_SMALL - 0.8, 600, True)[0]
             model_x = m + 11 * S + nw + 6 * S
             avail = max(18 * S, x - model_x - 2 * S)
-            c.text(model_x, y, d.get("model") or "", size=self.SIZE_SMALL - 0.9,
+            model = d.get("model") or ""
+            if d.get("rm") or d.get("tran") == "usb":
+                vendor = (d.get("vendor") or "").strip()
+                if vendor and vendor.lower() not in model.lower() and vendor.upper() not in ("ATA", "USB"):
+                    model = ("%s %s" % (vendor, model)).strip()
+                model = ("%s · USB %s" % (model, human_size_short(d.get("size")))).strip()
+            c.text(model_x, y, model, size=self.SIZE_SMALL - 0.9,
                    color=Palette.dim, width=avail, ellipsize=True)
             c.y = y + (self.ROW - 6) * S
         c.y += 2 * S
