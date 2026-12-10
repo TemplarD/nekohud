@@ -33,13 +33,17 @@ from collections import deque
 
 APP_ID = "io.github.templard.NekoHud"
 APP_NAME = "NEKOHUD"
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 
 HOME = os.path.expanduser("~")
 CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "nekohud")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 DATA_DIR = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.join(HOME, ".local", "share")), "nekohud")
-PLUGIN_DIRS = (os.path.join(DATA_DIR, "plugins"), os.path.join(CONFIG_DIR, "plugins"))
+SYSTEM_DIR = "/usr/share/nekohud"
+# порядок: пользовательские плагины перекрывают установленные, системные — последние
+PLUGIN_DIRS = (os.path.join(CONFIG_DIR, "plugins"),
+               os.path.join(DATA_DIR, "plugins"),
+               os.path.join(SYSTEM_DIR, "plugins"))
 PLUGIN_API = 1
 
 DEFAULTS = {

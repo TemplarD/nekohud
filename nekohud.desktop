@@ -9,6 +9,6 @@ Exec=nekohud
 Icon=nekohud
 Terminal=false
 Categories=System;Monitor;
-Keywords=hud;monitor;gpu;cpu;nvidia;amd;mangohud;
+Keywords=hud;monitor;gpu;cpu;temperature;disk;fan;
 StartupNotify=false
 X-GNOME-UsesNotifications=false

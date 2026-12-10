@@ -50,6 +50,22 @@
 * Не тормозит: медленные атрибуты (`power1_average` у старых `amdgpu` читается
   до 0.5 с и блокирует соседние) вынесены в отдельный поток на карту.
 
+## Пакет .deb
+
+```bash
+./packaging/build_deb.sh          # dist/nekohud_<версия>_all.deb
+sudo apt install ./dist/nekohud_<версия>_all.deb
+```
+
+Пакет ставит `/usr/bin/nekohud`, плагины в `/usr/share/nekohud/plugins`,
+ярлык, иконку и udev-правило для кулеров. Пользовательский конфиг
+(`~/.config/nekohud`) не входит в пакет и не удаляется. Если ранее ставили
+через `./install.sh`, уберите пользовательскую копию (`./install.sh --uninstall`),
+иначе `~/.local/bin/nekohud` перекроет системный.
+
+Как публиковать (GitHub Releases, PPA, Snap/App Center, Flathub) —
+[`packaging/PUBLISHING.md`](packaging/PUBLISHING.md).
+
 ## Установка
 
 ```bash
@@ -89,6 +105,15 @@ nekohud --screenshot f.png
 Горячая клавиша в GNOME: *Настройки → Клавиатура → Сочетания клавиш → Свои* →
 команда `nekohud` — запуск второго экземпляра просто переключает видимость окна
 (связь через unix-сокет в `$XDG_RUNTIME_DIR`, без D-Bus).
+
+## Версия 1.5.1
+
+- **`.deb`-пакет**: `packaging/build_deb.sh` собирает установочный пакет без
+  debhelper, с ярлыком, иконкой, плагинами в `/usr/share/nekohud/plugins` и
+  udev-правилом для кулеров; см. `packaging/PUBLISHING.md`;
+- плагины ищутся и в `/usr/share/nekohud/plugins` (пакетная установка), порядок:
+  пользовательские → `~/.local/share` → системные;
+- ярлык: убрано лишнее слово из Keywords, добавлены диск/температура/кулер.
 
 ## Версия 1.5.0
 
@@ -304,6 +329,7 @@ nekohud --fan ID auto              # обратно в авто
 ```
 nekohud.py        — весь HUD (sysfs/proc сэмплинг + GTK3/Cairo отрисовка)
 plugins/          — плагины (fan_control.py — универсальные кулеры hwmon)
+packaging/        — build_deb.sh и PUBLISHING.md (сборка и публикация .deb)
 tests/            — тесты плагина на фейковом sysfs (unittest)
 install.sh        — установка/удаление/автозапуск/udev-правило
 nekohud.desktop   — ярлык
