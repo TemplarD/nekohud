@@ -33,7 +33,7 @@ from collections import deque
 
 APP_ID = "io.github.templard.NekoHud"
 APP_NAME = "NEKOHUD"
-VERSION = "1.3.1"
+VERSION = "1.4.0"
 
 HOME = os.path.expanduser("~")
 CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "nekohud")
@@ -53,6 +53,7 @@ DEFAULTS = {
     "always_on_top": True,
     "tray": True,
     "disks_expanded": False,
+    "cpu_expanded": {},      # {"0": true, "1": false} — раскрытые сокеты
     "plugins": {},           # {"fan_control": {"enabled": true, ...}}
     "modules": {
         "cpu": True,
@@ -113,6 +114,7 @@ STRINGS = {
         "rpm": "об/мин",
         "pkg": "пакет",
         "cores": "ядер",
+        "threads": "потоков",
         "master": "master",
         "compute": "compute",
         "present": "ВЫВОД",
@@ -160,6 +162,7 @@ STRINGS = {
         "rpm": "rpm",
         "pkg": "pkg",
         "cores": "cores",
+        "threads": "threads",
         "master": "master",
         "compute": "compute",
         "present": "DISPLAY",
@@ -1087,8 +1090,13 @@ def sample_cpu(delay=None):
     group = {}
     for i, _v in enumerate(cpus):
         pkg = pkgs[i] if i < len(pkgs) else 0
-        g = group.setdefault(pkg, {"cores": 0, "db": 0.0, "dt": 0.0, "freqs": []})
+        g = group.setdefault(pkg, {"cores": 0, "db": 0.0, "dt": 0.0, "freqs": [],
+                                   "threads": [], "phys": set()})
         g["cores"] += 1
+        g["threads"].append(i)
+        cid = core_ids[i] if i < len(core_ids) else None
+        if cid is not None:
+            g["phys"].add(cid)
         if i < len(deltas):
             g["db"] += deltas[i][0]
             g["dt"] += deltas[i][1]
@@ -1104,6 +1112,8 @@ def sample_cpu(delay=None):
             "load": pct(g["db"], g["dt"]),
             "temp": temps.get(pkg),
             "cores": g["cores"],
+            "threads": g["threads"],
+            "phys_cores": len(g["phys"]) or None,
             "freq": (sum(fl) / len(fl)) if fl else None,
             "model": models.get(pkg),
         })
@@ -1172,9 +1182,11 @@ class DemoSnapshot:
             "models": {0: "Intel(R) Xeon(R) CPU E5-2666 v3 @ 2.90GHz",
                        1: "Intel(R) Xeon(R) CPU E5-2666 v3 @ 2.90GHz"},
             "packages": [
-                {"id": 0, "load": 41.0, "temp": 47.0, "cores": 20, "freq": 3180.0,
+                {"id": 0, "load": 41.0, "temp": 47.0, "cores": 20, "phys_cores": 10,
+                 "threads": list(range(0, 20)), "freq": 3180.0,
                  "model": "Intel(R) Xeon(R) CPU E5-2666 v3 @ 2.90GHz"},
-                {"id": 1, "load": 33.0, "temp": 49.0, "cores": 20, "freq": 3040.0,
+                {"id": 1, "load": 33.0, "temp": 49.0, "cores": 20, "phys_cores": 10,
+                 "threads": list(range(20, 40)), "freq": 3040.0,
                  "model": "Intel(R) Xeon(R) CPU E5-2666 v3 @ 2.90GHz"},
             ],
             "ram_used": 36 * 1024 ** 3,
@@ -1748,6 +1760,7 @@ class Hud:
         self._tray_item = None
         self._tray_menu_obj = None
         self._disk_hit = None
+        self._cpu_hits = []
 
         fonts = {
             "family": "DejaVu Sans",
@@ -1927,6 +1940,14 @@ class Hud:
         self.apply_size()
         self.win.queue_draw()
 
+    def set_cpu_expanded(self, pkg_id, on):
+        d = dict(self.cfg.get("cpu_expanded") or {})
+        d[str(pkg_id)] = bool(on)
+        self.cfg["cpu_expanded"] = d
+        save_config(self.cfg)
+        self.apply_size()
+        self.win.queue_draw()
+
     # -- placement ------------------------------------------------------------
     def _place(self):
         pos = self.cfg.get("position")
@@ -2045,6 +2066,12 @@ class Hud:
             menu.popup_at_pointer(ev)
             return True
         if ev.button == 1:
+            for pkg_id, rect in self._cpu_hits:
+                x0, y0, w0, h0 = rect
+                if x0 <= ev.x <= x0 + w0 and y0 <= ev.y <= y0 + h0:
+                    cur = bool((self.cfg.get("cpu_expanded") or {}).get(str(pkg_id)))
+                    self.set_cpu_expanded(pkg_id, not cur)
+                    return True
             hit = self._disk_hit
             if hit:
                 x0, y0, w0, h0 = hit
@@ -2361,12 +2388,17 @@ class Hud:
             c.y += (h + 6) * S
 
         # раздельная загрузка физических CPU (сокетов) + общее среднее выше
+        self._cpu_hits = []
         pkgs = cpu.get("packages") or []
         if mods.get("sockets", True) and len(pkgs) > 1:
             for pk in pkgs:
                 y = c.y
-                c.text(m, y, "CPU%d" % pk["id"], size=self.SIZE_SMALL, color=Palette.cpu, weight=600)
-                bx = m + 36 * S
+                expanded = bool((self.cfg.get("cpu_expanded") or {}).get(str(pk["id"])))
+                arrow = "▾" if expanded else "▸"
+                c.text(m, y, arrow, size=self.SIZE_SMALL, color=(0.72, 0.62, 0.95), weight=700)
+                c.text(m + 10 * S, y, "CPU%d" % pk["id"], size=self.SIZE_SMALL,
+                       color=Palette.cpu, weight=600)
+                bx = m + 46 * S
                 barw = 70 * S
                 c.bar(bx, y + 3.5 * S, barw, 4 * S, pk["load"] / 100.0, Palette.cpu)
                 tw = c.text(bx + barw + 8 * S, y, "%.0f%%" % pk["load"], size=self.SIZE_SMALL,
@@ -2377,7 +2409,42 @@ class Hud:
                 if pk.get("temp") is not None:
                     c.text(c.w - m, y, "%.0f°C" % pk["temp"], size=self.SIZE_SMALL,
                            color=temp_color(pk["temp"], 70, 90), align="right", mono=True)
+                self._cpu_hits.append((pk["id"], (m, y - 1 * S, inner_w, (self.ROW - 5) * S)))
                 c.y = y + (self.ROW - 5) * S
+
+                if expanded:
+                    model = pk.get("model") or cpu.get("model") or ""
+                    desc = model
+                    if pk.get("phys_cores"):
+                        desc = "%s · %d %s / %d %s" % (model, pk["phys_cores"],
+                                                       self.t("cores"), pk["cores"],
+                                                       self.t("threads"))
+                    if desc:
+                        c.text(m + 10 * S, c.y, desc, size=self.SIZE_SMALL - 1.0,
+                               color=Palette.faint, width=inner_w - 10 * S, ellipsize=True)
+                        c.y += (self.ROW - 6) * S
+                    idxs = pk.get("threads") or []
+                    if idxs:
+                        n = len(idxs)
+                        gap = 1.5 * S
+                        bw = max(1.0, (inner_w - gap * (n - 1)) / n)
+                        h = 10 * S
+                        ct = cpu.get("cpu_temps") or []
+                        allc = cpu["cpus"]
+                        for j, i in (enumerate(idxs) if c.draw_enabled else ()):
+                            x = m + j * (bw + gap)
+                            v = allc[i] if i < len(allc) else 0.0
+                            fr = max(0.0, min(1.0, v / 100.0))
+                            c.cr.set_source_rgba(1, 1, 1, 0.09)
+                            c._rrect(x, c.y, bw, h, min(2 * S, bw / 2))
+                            c.cr.fill()
+                            fh = max(1.6 * S, h * fr)
+                            tv = ct[i] if i < len(ct) else None
+                            col = core_temp_color(tv) if tv is not None else core_color(fr)
+                            c.cr.set_source_rgba(col[0], col[1], col[2], 0.45 + 0.55 * fr)
+                            c._rrect(x, c.y + h - fh, bw, fh, min(2 * S, bw / 2))
+                            c.cr.fill()
+                        c.y += (h + 6) * S
 
     def draw_ram(self, c, m, inner_w):
         S = self.scale
