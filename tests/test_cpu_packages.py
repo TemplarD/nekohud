@@ -49,7 +49,10 @@ class TestPackages(unittest.TestCase):
         hot_phys = nh.thread_square_color(1.0, 85.0, False, 20, 60)
         hot_log = nh.thread_square_color(1.0, 85.0, True, 20, 60)
         self.assertTrue(280 < hue(hot_phys) < 320)   # физическое при 85 °C — розово-фиолетовое
-        self.assertTrue(225 < hue(hot_log) < 255)    # логическое — всегда синее
+        self.assertTrue(190 < hue(hot_log) < 210)    # логическое — всегда голубое (не синее)
+        r, g, b = hot_log
+        self.assertGreater(g, 0.65)                  # светлее/голубее чистого синего
+        self.assertLess(r, 0.45)
 
     def test_core_temp_color_scale(self):
         import colorsys

@@ -33,7 +33,7 @@ from collections import deque
 
 APP_ID = "io.github.templard.NekoHud"
 APP_NAME = "NEKOHUD"
-VERSION = "1.5.2"
+VERSION = "1.5.3"
 
 HOME = os.path.expanduser("~")
 CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "nekohud")
@@ -1865,10 +1865,16 @@ def core_color(fr):
     return (0.32 + 0.68 * t, 0.86 - 0.14 * t, 0.98 - 0.72 * t)
 
 
+def logical_core_color():
+    """Голубой «светового меча» для логических (SMT) потоков: яркий, небесно-циановый."""
+    import colorsys
+    return colorsys.hsv_to_rgb(200.0 / 360.0, 0.68, 1.0)   # ~#52C5FF
+
+
 def thread_square_color(fr, tv, is_logical, lo=20.0, hi=60.0):
-    """Цвет квадратика потока: логический всегда холодный синий, физический — по температуре."""
+    """Цвет квадратика потока: логический всегда голубой, физический — по температуре."""
     if is_logical:
-        return core_temp_color(lo, lo, hi)
+        return logical_core_color()
     return core_temp_color(tv, lo, hi) if tv is not None else core_color(fr)
 
 
