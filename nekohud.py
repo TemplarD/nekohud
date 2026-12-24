@@ -33,7 +33,7 @@ from collections import deque
 
 APP_ID = "io.github.templard.NekoHud"
 APP_NAME = "NEKOHUD"
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 
 HOME = os.path.expanduser("~")
 CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "nekohud")
@@ -123,6 +123,8 @@ STRINGS = {
         "menu_lang": "Язык",
         "menu_info": "Обновить инфо о рендере",
         "menu_snapshot": "Снимок в PNG…",
+        "snapshot_saved": "Снимок сохранён: %s",
+        "snapshot_failed": "Не удалось сохранить снимок",
         "menu_config": "Открыть папку конфига",
         "rpm": "об/мин",
         "pkg": "пакет",
@@ -177,6 +179,8 @@ STRINGS = {
         "menu_lang": "Language",
         "menu_info": "Refresh renderer info",
         "menu_snapshot": "Save PNG…",
+        "snapshot_saved": "Snapshot saved: %s",
+        "snapshot_failed": "Could not save snapshot",
         "menu_config": "Open config folder",
         "rpm": "rpm",
         "pkg": "pkg",
@@ -1009,6 +1013,37 @@ def cpu_core_ids():
     return ids
 
 
+_CPU_LOGICAL = {"flags": [], "at": 0.0}
+
+
+def cpu_logical():
+    """True для логических (SMT) потоков: второй и следующие sibling одного ядра.
+
+    Физическое ядро (первый CPU в группе core_id) красится по температуре,
+    логические потоки — всегда холодным синим: температура у них общая.
+    """
+    now = time.time()
+    if _CPU_LOGICAL["flags"] and (now - _CPU_LOGICAL["at"]) < 300:
+        return _CPU_LOGICAL["flags"]
+    n = os.cpu_count() or 0
+    pkgs = cpu_packages()
+    cids = cpu_core_ids()
+    seen = {}
+    flags = [False] * n
+    for i in range(n):
+        cid = cids[i] if i < len(cids) else None
+        if cid is None:
+            continue
+        key = (pkgs[i] if i < len(pkgs) else 0, cid)
+        if key in seen:
+            flags[i] = True
+        else:
+            seen[key] = i
+    _CPU_LOGICAL["flags"] = flags
+    _CPU_LOGICAL["at"] = now
+    return flags
+
+
 _FREQ_PATHS = {"paths": [], "at": 0.0}
 
 
@@ -1206,6 +1241,7 @@ def sample_cpu(delay=None):
     temps = cpu_package_temps()
     core_t = cpu_core_temps()
     core_ids = cpu_core_ids()
+    logical = cpu_logical()
     models = cpu_models()
     cpu_temps = []
     for i in range(len(pkgs)):
@@ -1252,6 +1288,7 @@ def sample_cpu(delay=None):
         "freq": (sum(valid) / len(valid)) if valid else None,
         "temps": temps,
         "cpu_temps": cpu_temps,
+        "logical": logical,
         "model": models.get(0) or (sorted(models.values())[0] if models else None),
         "models": models,
         "packages": packages,
@@ -1310,6 +1347,7 @@ class DemoSnapshot:
             "cpu_temps": [14, 22, 24, 31, 35, 38, 41, 44, 46, 48, 50, 52, 54, 56, 58, 59,
                           61, 63, 64, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 78, 80,
                           82, 84, 27, 29, 33, 36, 43, 47],
+            "logical": [False] * 10 + [True] * 10 + [False] * 10 + [True] * 10,
             "freq": 3120.0,
             "temps": {0: 47.0, 1: 49.0},
             "model": "Example CPU @ 3.20GHz",
@@ -1398,6 +1436,7 @@ class Snapshot:
                 "models": {str(k): v for k, v in (self.cpu.get("models") or {}).items()},
                 "temp_c": self.cpu["temps"],
                 "cpu_temps": self.cpu.get("cpu_temps"),
+                "logical": self.cpu.get("logical"),
                 "packages": self.cpu.get("packages", []),
                 "ram": {
                     "used": self.cpu["ram_used"],
@@ -1826,6 +1865,13 @@ def core_color(fr):
     return (0.32 + 0.68 * t, 0.86 - 0.14 * t, 0.98 - 0.72 * t)
 
 
+def thread_square_color(fr, tv, is_logical, lo=20.0, hi=60.0):
+    """Цвет квадратика потока: логический всегда холодный синий, физический — по температуре."""
+    if is_logical:
+        return core_temp_color(lo, lo, hi)
+    return core_temp_color(tv, lo, hi) if tv is not None else core_color(fr)
+
+
 def core_temp_color(t, lo=20.0, hi=60.0):
     """Температура ядра -> цвет квадратика.
 
@@ -1865,6 +1911,28 @@ def temp_color(v, warn=75.0, crit=90.0):
     if v >= warn:
         return Palette.warn
     return Palette.text
+
+
+def pictures_dir():
+    """Папка изображений пользователя: XDG_PICTURES_DIR из user-dirs.dirs, иначе ~/Pictures."""
+    cfg = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")),
+                       "user-dirs.dirs")
+    path = None
+    try:
+        with open(cfg, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if line.startswith("XDG_PICTURES_DIR="):
+                    val = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    val = val.replace("${HOME}", HOME).replace("$HOME", HOME)
+                    if val.startswith("~"):
+                        val = HOME + val[1:]
+                    if os.path.isabs(val) and os.path.normpath(val) != os.path.normpath(HOME):
+                        path = val
+                    break
+    except OSError:
+        pass
+    return path or os.path.join(HOME, "Pictures")
 
 
 class Hud:
@@ -2366,25 +2434,46 @@ class Hud:
         self.t = T(code)
 
     def snapshot_path(self):
-        pics = os.path.join(HOME, "Pictures")
-        if not os.path.isdir(pics):
+        pics = pictures_dir()
+        try:
+            os.makedirs(pics, exist_ok=True)
+        except OSError:
             pics = os.environ.get("XDG_CACHE_HOME", os.path.join(HOME, ".cache"))
+            try:
+                os.makedirs(pics, exist_ok=True)
+            except OSError:
+                pass
         return os.path.join(pics, "nekohud-%s.png" % time.strftime("%Y%m%d-%H%M%S"))
+
+    def _notify(self, body, title=None):
+        try:
+            if shutil.which("notify-send"):
+                subprocess.Popen(
+                    ["notify-send", "-a", APP_NAME, "-i", "nekohud",
+                     title or APP_NAME, body],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
 
     def save_snapshot(self):
         try:
             gw = self.win.get_window()
-            if gw is None:
+            pb = None
+            if gw is not None:
+                pb = Gdk.pixbuf_get_from_window(gw, 0, 0, self.win.get_allocated_width(),
+                                                self.win.get_allocated_height())
+            if pb is None:
+                dprint("snapshot failed: no pixbuf")
+                self._notify(self.t("snapshot_failed"))
                 return
-            pb = Gdk.pixbuf_get_from_window(gw, 0, 0, self.win.get_allocated_width(),
-                                            self.win.get_allocated_height())
-            if pb:
-                path = self.snapshot_path()
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                pb.savev(path, "png", [], [])
-                dprint("snapshot saved:", path)
+            path = self.snapshot_path()
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            pb.savev(path, "png", [], [])
+            dprint("snapshot saved:", path)
+            self._notify(self.t("snapshot_saved") % path)
         except Exception:
             traceback.print_exc()
+            self._notify(self.t("snapshot_failed"))
 
     def open_config_dir(self):
         try:
@@ -2547,6 +2636,7 @@ class Hud:
             c_lo, c_hi = 20.0, 60.0
         if c_hi <= c_lo + 1:
             c_hi = c_lo + 1
+        logical = cpu.get("logical") or []
         pct = cpu["total"]
         temps = [v for v in cpu["temps"].values() if v]
         tmax = max(temps) if temps else None
@@ -2604,7 +2694,7 @@ class Hud:
                 c.cr.fill()
                 fh = max(1.6 * S, h * fr)      # даже у спящего потока виден цветной «пятак»
                 tv = ct[i] if i < len(ct) else None
-                col = core_temp_color(tv, c_lo, c_hi) if tv is not None else core_color(fr)
+                col = thread_square_color(fr, tv, i < len(logical) and logical[i], c_lo, c_hi)
                 c.cr.set_source_rgba(col[0], col[1], col[2], 0.45 + 0.55 * fr)
                 c._rrect(x, c.y + h - fh, bw, fh, min(2 * S, bw / 2))
                 c.cr.fill()
@@ -2664,7 +2754,7 @@ class Hud:
                             c.cr.fill()
                             fh = max(1.6 * S, h * fr)
                             tv = ct[i] if i < len(ct) else None
-                            col = core_temp_color(tv, c_lo, c_hi) if tv is not None else core_color(fr)
+                            col = thread_square_color(fr, tv, i < len(logical) and logical[i], c_lo, c_hi)
                             c.cr.set_source_rgba(col[0], col[1], col[2], 0.45 + 0.55 * fr)
                             c._rrect(x, c.y + h - fh, bw, fh, min(2 * S, bw / 2))
                             c.cr.fill()
