@@ -38,6 +38,15 @@ class TestPicturesDir(unittest.TestCase):
                 else:
                     os.environ["XDG_CONFIG_HOME"] = old
 
+    def test_core_numbers_default(self):
+        self.assertEqual(nh.DEFAULTS["core_numbers"], "hover")
+
+    def test_grid_hit(self):
+        grids = [(10, 20, 100, 12, [0, 1])]
+        self.assertEqual(nh.Hud._grid_hit((50, 25), grids), 0)
+        self.assertEqual(nh.Hud._grid_hit((5, 25), grids), -1)
+        self.assertEqual(nh.Hud._grid_hit(None, grids), -1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

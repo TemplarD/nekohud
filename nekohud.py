@@ -33,7 +33,7 @@ from collections import deque
 
 APP_ID = "io.github.templard.NekoHud"
 APP_NAME = "NEKOHUD"
-VERSION = "1.5.3"
+VERSION = "1.5.4"
 
 HOME = os.path.expanduser("~")
 CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "nekohud")
@@ -61,6 +61,7 @@ DEFAULTS = {
     "gpu_clients_expanded": {},   # {"0000:81:00.0": true} — раскрытые клиенты GPU
     "cpu_temp_min": 20,      # °C: синий на шкале цвета ядер
     "cpu_temp_max": 60,      # °C: красный
+    "core_numbers": "hover",  # off | hover | always — номера потоков под квадратиками
     "plugins": {},           # {"fan_control": {"enabled": true, ...}}
     "modules": {
         "cpu": True,
@@ -111,6 +112,10 @@ STRINGS = {
         "menu_disks_show": "Диски: развернуть",
         "menu_disks_hide": "Диски: свернуть",
         "menu_cpu_colors": "Цвета ядер…",
+        "menu_core_numbers": "Номера ядер",
+        "core_num_off": "Без номеров",
+        "core_num_hover": "При наведении",
+        "core_num_always": "Показывать всегда",
         "cpu_tmin": "Синий при, °C",
         "cpu_tmax": "Красный при, °C",
         "apply": "Применить",
@@ -167,6 +172,10 @@ STRINGS = {
         "menu_disks_show": "Disks: expand",
         "menu_disks_hide": "Disks: collapse",
         "menu_cpu_colors": "Core colors…",
+        "menu_core_numbers": "Core numbers",
+        "core_num_off": "No numbers",
+        "core_num_hover": "On hover",
+        "core_num_always": "Always show",
         "cpu_tmin": "Blue at, °C",
         "cpu_tmax": "Red at, °C",
         "apply": "Apply",
@@ -1759,30 +1768,35 @@ class Canvas:
     def font(self, size):
         return "%s %d" % (self.fonts["family"], max(6, int(round(size * self.s))))
 
-    def layout(self, text, size=10.5, weight=400, mono=False):
-        key = (text, size, weight, mono)
+    def layout(self, text, size=10.5, weight=400, mono=False, px=False):
+        key = (text, size, weight, mono, px)
         lay = self._layouts.get(key)
         if lay is not None:
             return lay
         cr = self.cr if self.draw_enabled else self._measure_cr
         lay = PangoCairo.create_layout(cr)
-        desc = Pango.FontDescription(self.font(size))
+        if px:
+            fam = self.fonts["mono"] if (mono and self.fonts.get("mono")) else self.fonts["family"]
+            desc = Pango.FontDescription(fam)
+            desc.set_absolute_size(max(4.0, size * self.s) * Pango.SCALE)
+        else:
+            desc = Pango.FontDescription(self.font(size))
+            if mono and self.fonts.get("mono"):
+                desc.set_family(self.fonts["mono"])
         desc.set_weight(WEIGHTS[int(weight)] if int(weight) in WEIGHTS else Pango.Weight.NORMAL)
-        if mono and self.fonts.get("mono"):
-            desc.set_family(self.fonts["mono"])
         lay.set_font_description(desc)
         lay.set_text(text, -1)
         self._layouts[key] = lay
         return lay
 
-    def text_size(self, text, size, weight, mono=False):
-        lay = self.layout(text, size, weight, mono)
+    def text_size(self, text, size, weight, mono=False, px=False):
+        lay = self.layout(text, size, weight, mono, px)
         ext = lay.get_pixel_extents().logical_rect
         return ext.width, ext.height
 
     def text(self, x, y, text, size=10.5, color=None, weight=400, align="left",
-             width=None, ellipsize=False, mono=False):
-        lay = self.layout(text, size, weight, mono)
+             width=None, ellipsize=False, mono=False, px=False):
+        lay = self.layout(text, size, weight, mono, px)
         if ellipsize and width:
             lay.set_width(int(width * Pango.SCALE))
             lay.set_ellipsize(Pango.EllipsizeMode.END)
@@ -1950,6 +1964,7 @@ class Hud:
     BAR = 5         # толщина полоски
     SIZE = 10.0     # базовый кегль
     SIZE_SMALL = 8.6
+    CORE_NUM_H = 9.0   # высота полоски с номерами потоков, px при scale=1
 
     def __init__(self, app, cfg, t, demo=False):
         self.app = app
@@ -1977,6 +1992,8 @@ class Hud:
         self._cpu_hits = []
         self._client_hits = []
         self._colors_win = None
+        self._mouse = None
+        self._core_grids = []
 
         fonts = {
             "family": "DejaVu Sans",
@@ -2002,11 +2019,14 @@ class Hud:
             Gdk.EventMask.BUTTON_PRESS_MASK
             | Gdk.EventMask.BUTTON_RELEASE_MASK
             | Gdk.EventMask.POINTER_MOTION_MASK
+            | Gdk.EventMask.ENTER_NOTIFY_MASK
+            | Gdk.EventMask.LEAVE_NOTIFY_MASK
         )
         self.win.connect("draw", self.on_draw)
         self.win.connect("button-press-event", self.on_button_press)
         self.win.connect("button-release-event", self.on_button_release)
         self.win.connect("motion-notify-event", self.on_motion)
+        self.win.connect("leave-notify-event", self.on_leave)
         self.win.connect("key-press-event", self.on_key)
         self.win.connect("delete-event", self.on_delete)
 
@@ -2172,6 +2192,14 @@ class Hud:
         self.apply_size()
         self.win.queue_draw()
 
+    def set_core_numbers(self, mode):
+        if mode not in ("off", "hover", "always"):
+            return
+        self.cfg["core_numbers"] = mode
+        save_config(self.cfg)
+        self.apply_size()
+        self.win.queue_draw()
+
     def open_cpu_colors(self):
         import gi
         gi.require_version("Gtk", "3.0")
@@ -2296,6 +2324,25 @@ class Hud:
              else self.t("menu_disks_show"),
              lambda: self.set_disks_expanded(not self.cfg.get("disks_expanded")))
         item(self.t("menu_cpu_colors"), self.open_cpu_colors)
+        cn = Gtk.MenuItem(label=self.t("menu_core_numbers"))
+        sub = Gtk.Menu()
+        cur = self.cfg.get("core_numbers", "hover")
+        if cur not in ("off", "hover", "always"):
+            cur = "hover"
+        first = None
+        for val, key in (("off", "core_num_off"), ("hover", "core_num_hover"),
+                         ("always", "core_num_always")):
+            if first is None:
+                it = Gtk.RadioMenuItem(label=self.t(key))
+                first = it
+            else:
+                it = Gtk.RadioMenuItem.new_with_label_from_widget(first, self.t(key))
+            it.set_active(cur == val)
+            it.connect("toggled",
+                       lambda w, v=val: self.set_core_numbers(v) if w.get_active() else None)
+            sub.append(it)
+        cn.set_submenu(sub)
+        m.append(cn)
         m.append(Gtk.SeparatorMenuItem())
         if self.cfg.get("compact"):
             item(self.t("menu_full"), lambda: self.set_compact(False))
@@ -2383,7 +2430,32 @@ class Hud:
             ny = int(wy + (ev.y_root - ry))
             self.win.move(nx, ny)
             return True
+        pos = (int(ev.x), int(ev.y))
+        if pos != self._mouse:
+            mode = self.cfg.get("core_numbers", "hover")
+            old = self._grid_hit(self._mouse, self._core_grids)
+            self._mouse = pos
+            if mode == "hover" and self._grid_hit(pos, self._core_grids) != old:
+                self.win.queue_draw()
         return False
+
+    def on_leave(self, *_a):
+        if self._mouse is not None:
+            self._mouse = None
+            if self.cfg.get("core_numbers", "hover") == "hover":
+                self.win.queue_draw()
+        return False
+
+    @staticmethod
+    def _grid_hit(mouse, grids):
+        if not mouse:
+            return -1
+        x, y = mouse
+        for k, g in enumerate(grids or []):
+            gx, gy, gw, gh = g[0], g[1], g[2], g[3]
+            if gx <= x <= gx + gw and gy <= y <= gy + gh:
+                return k
+        return -1
 
     def on_button_release(self, _w, ev):
         if ev.button == 1 and self._pressed:
@@ -2631,6 +2703,35 @@ class Hud:
         c.y += m - 4 * S
 
     # -- blocks ---------------------------------------------------------------
+    def _draw_core_grid(self, c, m, gy, inner_w, values, labels, ct, logical,
+                        c_lo, c_hi, h, numbers_active):
+        """Квадратики потоков: высота = загрузка, цвет = температура/голубой SMT.
+
+        Внизу под каждым квадратиком при numbers_active рисуется номер потока.
+        """
+        S = self.scale
+        n = len(values)
+        if not n or not c.draw_enabled:
+            return
+        gap = 1.5 * S
+        bw = max(1.0, (inner_w - gap * (n - 1)) / n)
+        for j, v in enumerate(values):
+            idx = labels[j] if j < len(labels) else j
+            x = m + j * (bw + gap)
+            fr = max(0.0, min(1.0, v / 100.0))
+            c.cr.set_source_rgba(1, 1, 1, 0.09)
+            c._rrect(x, gy, bw, h, min(2 * S, bw / 2))
+            c.cr.fill()
+            fh = max(1.6 * S, h * fr)      # даже у спящего потока виден цветной «пятак»
+            tv = ct[idx] if idx < len(ct) else None
+            col = thread_square_color(fr, tv, idx < len(logical) and logical[idx], c_lo, c_hi)
+            c.cr.set_source_rgba(col[0], col[1], col[2], 0.45 + 0.55 * fr)
+            c._rrect(x, gy + h - fh, bw, fh, min(2 * S, bw / 2))
+            c.cr.fill()
+            if numbers_active:
+                c.text(x + bw / 2.0, gy + h + 0.5 * S, str(idx), size=5.8,
+                       color=Palette.dim, align="center", mono=True, px=True)
+
     def draw_cpu(self, c, m, inner_w, mods):
         S = self.scale
         snap = self.snapshot
@@ -2642,6 +2743,13 @@ class Hud:
             c_lo, c_hi = 20.0, 60.0
         if c_hi <= c_lo + 1:
             c_hi = c_lo + 1
+        num_mode = self.cfg.get("core_numbers", "hover")
+        if num_mode not in ("off", "hover", "always"):
+            num_mode = "hover"
+        prev_grids = self._core_grids
+        hovered = self._grid_hit(self._mouse, prev_grids) if num_mode == "hover" else -1
+        self._core_grids = []
+        num_extra = (self.CORE_NUM_H * S) if num_mode != "off" else 0.0
         logical = cpu.get("logical") or []
         pct = cpu["total"]
         temps = [v for v in cpu["temps"].values() if v]
@@ -2687,24 +2795,15 @@ class Hud:
         cores = cpu["cpus"]
         if mods.get("cores", True) and cores:
             n = len(cores)
-            gap = 1.5 * S
-            bw = max(1.0, (inner_w - gap * (n - 1)) / n)
             h = 12 * S
-            ct = cpu.get("cpu_temps") or []
-            for i, v in (enumerate(cores) if c.draw_enabled else ()):
-                x = m + i * (bw + gap)
-                fr = max(0.0, min(1.0, v / 100.0))
-                # тёмный трек, видимый даже при простое
-                c.cr.set_source_rgba(1, 1, 1, 0.09)
-                c._rrect(x, c.y, bw, h, min(2 * S, bw / 2))
-                c.cr.fill()
-                fh = max(1.6 * S, h * fr)      # даже у спящего потока виден цветной «пятак»
-                tv = ct[i] if i < len(ct) else None
-                col = thread_square_color(fr, tv, i < len(logical) and logical[i], c_lo, c_hi)
-                c.cr.set_source_rgba(col[0], col[1], col[2], 0.45 + 0.55 * fr)
-                c._rrect(x, c.y + h - fh, bw, fh, min(2 * S, bw / 2))
-                c.cr.fill()
-            c.y += (h + 6) * S
+            gy = c.y
+            labels = list(range(n))
+            k = len(self._core_grids)
+            self._core_grids.append((m, gy, inner_w, h + num_extra, labels))
+            active = num_mode == "always" or (num_mode == "hover" and k == hovered)
+            self._draw_core_grid(c, m, gy, inner_w, cores, labels,
+                                 cpu.get("cpu_temps") or [], logical, c_lo, c_hi, h, active)
+            c.y = gy + h + 6 * S + num_extra
 
         # раздельная загрузка физических CPU (сокетов) + общее среднее выше
         self._cpu_hits = []
@@ -2745,26 +2844,17 @@ class Hud:
                         c.y += (self.ROW - 7) * S
                     idxs = pk.get("threads") or []
                     if idxs:
-                        n = len(idxs)
-                        gap = 1.5 * S
-                        bw = max(1.0, (inner_w - gap * (n - 1)) / n)
                         h = 10 * S
+                        gy = c.y
                         ct = cpu.get("cpu_temps") or []
                         allc = cpu["cpus"]
-                        for j, i in (enumerate(idxs) if c.draw_enabled else ()):
-                            x = m + j * (bw + gap)
-                            v = allc[i] if i < len(allc) else 0.0
-                            fr = max(0.0, min(1.0, v / 100.0))
-                            c.cr.set_source_rgba(1, 1, 1, 0.09)
-                            c._rrect(x, c.y, bw, h, min(2 * S, bw / 2))
-                            c.cr.fill()
-                            fh = max(1.6 * S, h * fr)
-                            tv = ct[i] if i < len(ct) else None
-                            col = thread_square_color(fr, tv, i < len(logical) and logical[i], c_lo, c_hi)
-                            c.cr.set_source_rgba(col[0], col[1], col[2], 0.45 + 0.55 * fr)
-                            c._rrect(x, c.y + h - fh, bw, fh, min(2 * S, bw / 2))
-                            c.cr.fill()
-                        c.y += (h + 6) * S
+                        vals = [allc[i] if i < len(allc) else 0.0 for i in idxs]
+                        k = len(self._core_grids)
+                        self._core_grids.append((m, gy, inner_w, h + num_extra, list(idxs)))
+                        active = num_mode == "always" or (num_mode == "hover" and k == hovered)
+                        self._draw_core_grid(c, m, gy, inner_w, vals, idxs, ct, logical,
+                                             c_lo, c_hi, h, active)
+                        c.y = gy + h + 6 * S + num_extra
 
     def draw_ram(self, c, m, inner_w):
         S = self.scale
